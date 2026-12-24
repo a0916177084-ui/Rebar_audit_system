@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>鋼筋自動核對系統（柱＋梁・離線本機版）</title>
+  <link rel="stylesheet" href="/web/style.css" />
+</head>
+<body>
+  <!-- 頂部導覽列 -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">鋼</div>
+        <div>
+          <h1 class="brand-title">鋼筋自動核對系統</h1>
+          <p class="brand-sub">柱＋梁雙核心交叉檢核・100% 本機離線運作</p>
+        </div>
+      </div>
+
+      <nav class="main-tabs" role="tablist" aria-label="功能切換">
+        <button class="main-tab active" role="tab" aria-selected="true" data-tab="column">柱鋼筋核對</button>
+        <button class="main-tab" role="tab" aria-selected="false" data-tab="beam">梁鋼筋核對</button>
+        <button class="main-tab" role="tab" aria-selected="false" data-tab="history">歷史核對紀錄 <span id="historyBadge" class="tab-count">0</span></button>
+      </nav>
+
+      <div class="env-pill" id="envPill" title="本機離線環境狀態">
+        <span class="dot"></span>
+        <span id="envText">偵測本機環境中...</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- ==================== 1. 柱鋼筋核對分頁 ==================== -->
+    <section id="panel-column" class="tab-panel active">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>柱鋼筋施工圖交叉核對（純 RC / SRC 通用）</h2>
+            <p class="muted">自動將 .dwg 轉 .dxf（不修改原檔），依台灣耐震圍束區公式 <code>Lo = max(柱長邊, 1/6柱淨高Hn, 45cm)</code> 執行 7 大項核對，並產出 4 工作表 Excel 與 A4 圖文 PDF。</p>
+          </div>
+          <button type="button" class="btn btn-ghost" id="btnResetCol">清空重填</button>
+        </div>
+
+        <div class="form-grid">
+          <label class="field">
+            <span>專案／工地名稱</span>
+            <input type="text" id="colProject" value="桃園黃龍段 304" placeholder="例如：桃園黃龍段 304" />
+          </label>
+          <label class="field">
+            <span>目標樓層（必填）</span>
+            <input type="text" id="colFloor" value="2F" placeholder="例如：2F、5F、B1F" />
+          </label>
+          <label class="field">
+            <span>下層樓層（自動推算）</span>
+            <input type="text" id="colPrevFloor" value="" placeholder="留空自動推算（檢核異徑母套筒）" />
+          </label>
+          <label class="field">
+            <span>上層樓層（自動推算）</span>
+            <input type="text" id="colNextFloor" value="" placeholder="留空自動推算（檢核縮柱固定箍）" />
+          </label>
+          <label class="field">
+            <span>外箍保護層扣除 (cm)</span>
+            <input type="number" id="colCoverDeduct" value="10" min="0" max="30" />
+          </label>
+        </div>
+
+        <div class="upload-grid three-col">
+          <!-- 柱施工圖 PDF -->
+          <div class="upload-box" data-scope="col" data-slot="shop_pdf">
+            <div class="upload-head">
+              <span class="badge-req">必填</span>
+              <h3>1. 柱施工圖料單 (PDF)</h3>
+            </div>
+            <p class="upload-hint">拖曳檔案到此處，或點選上傳（支援單檔或多檔分棟）</p>
+            <input type="file" id="colShopInput" accept=".pdf" multiple hidden />
+            <button type="button" class="btn btn-outline btn-sm pick-btn" data-for="colShopInput">選擇 PDF 檔案</button>
+            <div class="file-list" id="list-col-shop_pdf"></div>
+          </div>
+
+          <!-- 結構柱配筋圖 S3A -->
+          <div class="upload-box" data-scope="col" data-slot="s3a">
+            <div class="upload-head">
+              <span class="badge-req">必填</span>
+              <h3>2. 結構柱配筋圖 S3A (.dwg/.dxf)</h3>
+            </div>
+            <p class="upload-hint">可多選分棟圖（系統自動辨識 A棟/B棟 標籤，亦可手動修改）</p>
+            <input type="file" id="colS3aInput" accept=".dwg,.dxf" multiple hidden />
+            <button type="button" class="btn btn-outline btn-sm pick-btn" data-for="colS3aInput">選擇 S3A 圖檔</button>
+            <div class="file-list" id="list-col-s3a"></div>
+          </div>
+
+          <!-- 結構平面圖 S1A -->
+          <div class="upload-box" data-scope="col" data-slot="plan">
+            <div class="upload-head">
+              <span class="badge-opt">選填</span>
+              <h3>3. 結構平面圖 S1A (.dwg/.dxf)</h3>
+            </div>
+            <p class="upload-hint">上傳後可自動比對 2F 平面漏／多柱清單</p>
+            <input type="file" id="colPlanInput" accept=".dwg,.dxf" hidden />
+            <button type="button" class="btn btn-outline btn-sm pick-btn" data-for="colPlanInput">選擇 S1A 圖檔</button>
+            <div class="file-list" id="list-col-plan"></div>
+          </div>
+        </div>
+
+        <div class="action-bar">
+          <button type="button" class="btn btn-primary btn-lg" id="btnRunCol">開始執行柱鋼筋核對</button>
+          <span class="action-tip">原始圖檔將複製至本機隔離區進行轉檔與核對，絕不覆寫原檔。</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 2. 梁鋼筋核對分頁 ==================== -->
+    <section id="panel-beam" class="tab-panel">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>梁鋼筋施工圖交叉核對（純 RC / SRC 雙模式）</h2>
+            <p class="muted">全面核對梁斷面、主筋號數與上下層支數、圖面支數加總、箍筋尺寸/間距、深梁腰筋、平面漏多梁；上傳 SRC 鋼柱製造圖即自動啟用 <code>ae</code> 續接器雙向嚴格核對。</p>
+          </div>
+          <button type="button" class="btn btn-ghost" id="btnResetBeam">清空重填</button>
+        </div>
+
+        <div class="form-grid">
+          <label class="field">
+            <span>專案／工地名稱</span>
+            <input type="text" id="beamProject" value="桃園黃龍段 304" placeholder="例如：桃園黃龍段 304" />
+          </label>
+          <label class="field">
+            <span>目標樓層（必填）</span>
+            <input type="text" id="beamFloor" value="2F" placeholder="例如：2F、3F" />
+          </label>
+          <label class="field">
+            <span>核對模式</span>
+            <select id="beamMode">
+              <option value="auto" selected>自動切換（依有無上傳鋼柱圖決定純RC/SRC）</option>
+              <option value="rc">強制純 RC 模式</option>
+              <option value="src">強制 SRC 模式（含鋼構 ae 續接器）</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>箍筋扣除值 (cm)</span>
+            <input type="number" id="beamCoverDeduct" value="10" min="0" max="30" />
+          </label>
+          <label class="field">
+            <span>小梁寬度門檻 (cm)</span>
+            <input type="number" id="beamSmallW" value="25" min="10" max="50" />
+          </label>
+          <label class="field">
+            <span>深梁腰筋門檻 (cm)</span>
+            <input type="number" id="beamWebD" value="90" min="50" max="200" />
+          </label>
+        </div>
+
+        <div class="upload-grid two-col">
+          <!-- 梁施工圖 PDF -->
+          <div class="upload-box" data-scope="beam" data-slot="shop_pdf">
+            <div class="upload-head">
+              <span class="badge-req">必填</span>
+              <h3>1. 梁施工圖 PDF（可多棟）</h3>
+            </div>
+            <p class="upload-hint">可一次拖入 A棟、B棟 施工圖 PDF，右側可修改棟別標籤</p>
+            <input type="file" id="beamShopInput" accept=".pdf" multiple hidden />
+            <button type="button" class="btn btn-outline btn-sm pick-btn" data-for="beamShopInput">選擇施工圖 PDF</button>
+            <div class="file-list" id="list-beam-shop_pdf"></div>
+          </div>
+
+          <!-- 結構梁配筋表 S4A -->
+          <div class="upload-box" data-scope="beam" data-slot="schedule">
+            <div class="upload-head">
+              <span class="badge-req">必填</span>
+              <h3>2. 結構梁配筋表 S4A (.dwg/.dxf)</h3>
+            </div>
+            <p class="upload-hint">支援同時上傳多份配筋表（如分棟 S4A-A01/B01 ＋ 不分棟 S4A-01）</p>
+            <input type="file" id="beamSchedInput" accept=".dwg,.dxf" multiple hidden />
+            <button type="button" class="btn btn-outline btn-sm pick-btn" data-for="beamSchedInput">選擇 S4A 配筋表</button>
+            <div class="file-list" id="list-beam-schedule"></div>
+          </div>
+
+          <!-- 結構平面圖 S1A + 流水號圖 -->
+          <div class="upload-box" data-scope="beam" data-slot="plan">
+            <div class="upload-head">
+              <span class="badge-opt">選填</span>
+              <h3>3. 結構平面圖 S1A 與流水號圖 (.dwg/.dxf)</h3>
+            </div>
+            <p class="upload-hint">用於漏／多梁比對（左側選 S1A 結構平面圖、右側選檢料流水號圖）</p>
+            <div class="btn-row">
+              <input type="file" id="beamPlanInput" accept=".dwg,.dxf" hidden />
+              <button type="button" class="btn btn-outline btn-sm pick-btn" data-for="beamPlanInput">選擇 S1A 平面圖</button>
+              <input type="file" id="beamNumPlanInput" accept=".dwg,.dxf" hidden />
+              <button type="button" class="btn btn-outline btn-sm pick-btn" data-for="beamNumPlanInput">選擇流水號圖</button>
+            </div>
+            <div class="file-list" id="list-beam-plan"></div>
+            <div class="file-list" id="list-beam-num_plan"></div>
+          </div>
+
+          <!-- SRC 鋼柱製造圖 -->
+          <div class="upload-box" data-scope="beam" data-slot="steel">
+            <div class="upload-head">
+              <span class="badge-opt">SRC 選填</span>
+              <h3>4. SRC 鋼柱製造圖 (C*.dwg / .dxf)</h3>
+            </div>
+            <p class="upload-hint">純 RC 案可留空；SRC 案可一次多選檔案或直接選整個鋼柱圖資料夾</p>
+            <div class="btn-row">
+              <input type="file" id="beamSteelFiles" accept=".dwg,.dxf" multiple hidden />
+              <button type="button" class="btn btn-outline btn-sm pick-btn" data-for="beamSteelFiles">多選鋼柱圖檔</button>
+              <input type="file" id="beamSteelDir" webkitdirectory directory multiple hidden />
+              <button type="button" class="btn btn-outline btn-sm pick-btn" data-for="beamSteelDir">選擇整包資料夾</button>
+            </div>
+            <div class="file-list compact" id="list-beam-steel"></div>
+          </div>
+        </div>
+
+        <div class="action-bar">
+          <button type="button" class="btn btn-primary btn-lg" id="btnRunBeam">開始執行梁鋼筋核對</button>
+          <span class="action-tip">若上傳大量 .dwg 檔，背景將自動呼叫本機 AutoCAD 多執行緒轉檔。</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 3. 歷史核對紀錄分頁 ==================== -->
+    <section id="panel-history" class="tab-panel">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>歷史核對紀錄</h2>
+            <p class="muted">所有已執行的核對結果、斷面圖與報告皆安全保存於本機 <code>runs\</code> 資料夾中，點擊即可重新載入檢視。</p>
+          </div>
+          <button type="button" class="btn btn-outline btn-sm" id="btnRefreshHistory">重新整理</button>
+        </div>
+        <div id="historyList" class="history-list">
+          <div class="empty-state">尚無歷史核對紀錄。</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 執行進度面板 ==================== -->
+    <section id="progressSection" class="card progress-card hidden" aria-live="polite">
+      <div class="progress-head">
+        <div>
+          <h3 id="progressTitle">正在執行核對...</h3>
+          <p id="progressStage" class="muted">準備上傳檔案</p>
+        </div>
+        <span id="progressPct" class="progress-pct">0%</span>
+      </div>
+      <div class="progress-bar-wrap">
+        <div id="progressBar" class="progress-bar" style="width: 0%"></div>
+      </div>
+      <details id="logDetails" open>
+        <summary>檢視即時執行日誌</summary>
+        <pre id="progressLog" class="log-console"></pre>
+      </details>
+    </section>
+
+    <!-- ==================== 互動核對結果儀表板 ==================== -->
+    <section id="resultSection" class="result-section hidden">
+      <div class="card">
+        <div class="result-header">
+          <div>
+            <div class="result-title-row">
+              <span id="resTypeBadge" class="type-pill">柱核對</span>
+              <h2 id="resTitle">核對結果</h2>
+            </div>
+            <p id="resSubtitle" class="muted"></p>
+          </div>
+          <div class="download-actions" id="downloadActions"></div>
+        </div>
+
+        <!-- KPI 統計卡片 -->
+        <div class="kpi-grid" id="kpiGrid"></div>
+
+        <!-- 結果內部子分頁與篩選列 -->
+        <div class="result-toolbar">
+          <div class="sub-tabs" id="resSubTabs" role="tablist"></div>
+          <div class="filter-controls">
+            <div class="sev-pills" id="sevPills">
+              <button type="button" class="pill active" data-sev="ALL">全部</button>
+              <button type="button" class="pill pill-high" data-sev="高">高異常</button>
+              <button type="button" class="pill pill-med" data-sev="中">中確認</button>
+              <button type="button" class="pill pill-tip" data-sev="提示">提示</button>
+            </div>
+            <input type="search" id="resSearch" class="search-input" placeholder="搜尋柱號 / 梁號 / 棟別 / 問題關鍵字..." />
+          </div>
+        </div>
+
+        <!-- 互動資料表格容器 -->
+        <div class="table-wrap" id="resTableWrap"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- 原生 <dialog> 柱斷面並排放大預覽視窗 -->
+  <dialog id="colPreviewDialog" class="preview-dialog">
+    <div class="dialog-shell">
+      <div class="dialog-header">
+        <div>
+          <h3 id="dlgColTitle">柱斷面並排檢核</h3>
+          <p id="dlgColMeta" class="muted"></p>
+        </div>
+        <div class="dialog-nav">
+          <button type="button" class="btn btn-outline btn-sm" id="btnPrevCol" title="上一根柱 (鍵盤 ←)">← 上一柱</button>
+          <button type="button" class="btn btn-outline btn-sm" id="btnNextCol" title="下一根柱 (鍵盤 →)">下一柱 →</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btnCloseDlg" aria-label="關閉視窗">✕ 關閉</button>
+        </div>
+      </div>
+
+      <div class="dialog-body">
+        <!-- 規範驗算摘要條 -->
+        <div class="dlg-spec-strip" id="dlgSpecStrip"></div>
+
+        <!-- 左右並排圖 -->
+        <div class="compare-grid">
+          <div class="compare-pane">
+            <div class="pane-bar">
+              <span class="pane-title">施工圖原圖</span>
+              <div class="pane-toggle">
+                <button type="button" class="mini-tab active" data-shopview="sec">下半斷面圖</button>
+                <button type="button" class="mini-tab" data-shopview="top">上半配筋表</button>
+              </div>
+            </div>
+            <div class="img-stage">
+              <img id="dlgShopImg" alt="施工圖原圖" />
+            </div>
+          </div>
+
+          <div class="compare-pane">
+            <div class="pane-bar">
+              <span class="pane-title">結構圖 S3A 設計斷面（DXF 1:1 渲染）</span>
+              <span id="dlgS3aBadge" class="mini-badge">S3A 基準</span>
+            </div>
+            <div class="img-stage">
+              <img id="dlgStructImg" alt="結構圖 S3A 斷面" />
+            </div>
+          </div>
+        </div>
+
+        <!-- 該柱問題／提示明細 -->
+        <div id="dlgIssuesBox" class="dlg-issues"></div>
+      </div>
+    </div>
+  </dialog>
+
+  <script src="/web/app.js"></script>
+</body>
+</html>

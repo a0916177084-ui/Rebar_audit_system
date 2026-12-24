@@ -1,0 +1,21 @@
+# 工地專案暫存、上傳圖檔、轉出 DXF 與產出報告（絕不推送上 GitHub）
+runs/
+_DXF轉換檔/
+*.dwg
+*.dxf
+*.pdf
+*.xlsx
+*.xls
+
+# Python 編譯快取與虛擬環境
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.log
+
+# 作業系統暫存檔
+.DS_Store
+Thumbs.db
+desktop.ini
