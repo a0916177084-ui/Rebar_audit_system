@@ -423,10 +423,24 @@ def parse_count_token(txt: str) -> tuple[int, str] | None:
     return None
 
 
+def extract_header_floor(spans: list[dict[str, Any]], anchors: dict[str, float]) -> tuple[str, str]:
+    """從 PDF 頁首標題（如 '桃園黃龍段  3FL-A棟梁  施工圖'）偵測並正規化樓層"""
+    row_h = anchors.get("row_h") or 10.0
+    cutoff_y = (anchors["斷面列"] - row_h * 0.3) if anchors.get("斷面列", 0.0) > 0 else 42.0
+    hdr_spans = sorted([s for s in spans if s["yc"] < cutoff_y], key=lambda z: (round(z["yc"] / 8.0), z["x0"]))
+    header_text = " ".join(s["text"] for s in hdr_spans).strip()
+    m = re.search(r"(?<![A-Za-z0-9])(B\d+FL?|\d+FL?|R\d*FL?|RHF|PRF)(?![A-Za-z0-9])", header_text, re.I)
+    if not m:
+        return header_text, ""
+    fl = m.group(1).upper().replace("FL", "F")
+    return header_text, fl
+
+
 def parse_page(page: fitz.Page, building: str, page_no: int, prev_page_res: dict[str, Any] | None = None) -> dict[str, Any]:
     spans = extract_spans(page)
     anchors = find_anchor_rows(spans)
     row_h = anchors["row_h"]
+    header_text, detected_floor = extract_header_floor(spans, anchors)
 
     left_spans = [s for s in spans if s["x0"] <= anchors["label_x1"] + 5.0]
     sheet_code, axis_name = "", ""
@@ -445,6 +459,7 @@ def parse_page(page: fitz.Page, building: str, page_no: int, prev_page_res: dict
     if not sec_labels:
         return {
             "building": building, "page": page_no, "sheet_code": sheet_code, "axis": axis_name,
+            "header_text": header_text, "detected_floor": detected_floor,
             "is_continuation_table_only": True, "has_virtual_left_col": False, "columns": [], "spans": [], "warnings": [],
         }
 
@@ -452,6 +467,7 @@ def parse_page(page: fitz.Page, building: str, page_no: int, prev_page_res: dict
     if len(col_bands) < 2:
         return {
             "building": building, "page": page_no, "sheet_code": sheet_code, "axis": axis_name,
+            "header_text": header_text, "detected_floor": detected_floor,
             "is_continuation_table_only": False, "has_virtual_left_col": has_virtual_left,
             "columns": [], "spans": [], "warnings": [f"無法定位柱區間（僅找到 {len(col_bands)} 根柱線）"],
         }
@@ -531,16 +547,35 @@ def parse_page(page: fitz.Page, building: str, page_no: int, prev_page_res: dict
         bot_parsed_cnts = [c for c in (parse_count_token(s["text"]) for s in row_texts(anchors["下層支數"], 0.65)) if c is not None]
         bot_cnt_list, bot_cnt_raw = [c[0] for c in bot_parsed_cnts], [c[1] for c in bot_parsed_cnts]
 
+        top_lap_texts = [s["text"].strip() for s in row_texts(anchors["上搭接"], 0.75)]
+        bot_lap_texts = [s["text"].strip() for s in row_texts(anchors["下搭接"], 0.75)]
+        top_has_neg_lap = any(re.fullmatch(r"-\d+", t) for t in top_lap_texts)
+        bot_has_neg_lap = any(re.fullmatch(r"-\d+", t) for t in bot_lap_texts)
+
+        # 放寬向上搜尋視窗至「上搭接」下緣，修復如 G102 主筋號數方框略偏上而漏抓
+        main_y_min = anchors["上搭接"] + row_h * 0.20
+        main_y_max = anchors["箍筋尺寸"] + row_h * 0.35
         main_rebar_cands = [
             s for s in spans
             if sx0 <= s["xc"] <= sx1
-            and (anchors["箍筋尺寸"] - row_h * 1.9) <= s["yc"] <= (anchors["箍筋尺寸"] + row_h * 0.35)
-            and s["size"] >= row_h * 0.75
-            and ("#" in s["text"] or re.fullmatch(r"\d+", s["text"]))
+            and main_y_min <= s["yc"] <= main_y_max
+            and s["size"] >= row_h * 0.78
+            and not any(ch in s["text"] for ch in ("(", ")", "=", "x", "X"))
+            and (
+                re.fullmatch(r"#\s*\d+", s["text"].strip())
+                or s["text"].strip() == "#"
+                or re.fullmatch(r"\d{1,2}", s["text"].strip())
+            )
         ]
-        main_rebar_txt = "".join(s["text"] for s in sorted(main_rebar_cands, key=lambda z: (z["x0"], z["y0"])))
-        m_rb = re.search(r"#\s*(\d+)", main_rebar_txt)
-        main_rebar = f"#{m_rb.group(1)}" if m_rb else main_rebar_txt
+        direct_rb = [s for s in main_rebar_cands if re.fullmatch(r"#\s*\d+", s["text"].strip())]
+        if direct_rb:
+            # 優先取字級最大且最接近箍筋尺寸列之主筋標示
+            best_rb = max(direct_rb, key=lambda z: (round(z["size"], 1), -abs(z["yc"] - anchors["箍筋尺寸"])))
+            main_rebar = re.sub(r"\s+", "", best_rb["text"])
+        else:
+            main_rebar_txt = "".join(s["text"] for s in sorted(main_rebar_cands, key=lambda z: (z["x0"], z["y0"])))
+            m_rb = re.search(r"#\s*(\d+)", main_rebar_txt)
+            main_rebar = f"#{m_rb.group(1)}" if m_rb else main_rebar_txt
 
         stir_items = [s for s in row_texts(anchors["箍筋尺寸"], 0.65) if not (s["size"] >= row_h * 0.85 and re.fullmatch(r"#\s*\d+", s["text"]))]
         stir_raw = " ".join(s["text"] for s in stir_items).strip()
@@ -674,6 +709,7 @@ def parse_page(page: fitz.Page, building: str, page_no: int, prev_page_res: dict
             "width": sec_w, "depth": sec_h, "main_rebar": main_rebar,
             "table_top_counts": top_cnt_list, "table_top_raw": top_cnt_raw,
             "table_bot_counts": bot_cnt_list, "table_bot_raw": bot_cnt_raw,
+            "top_has_neg_lap": top_has_neg_lap, "bot_has_neg_lap": bot_has_neg_lap,
             "geom_top": top_geom, "geom_bot": bot_geom,
             "stirrup_raw": stir_raw, "stirrups": stirrups_parsed,
             "stirrup_spacings": spc_items, "stirrup_detail": spc_detail,
@@ -700,6 +736,7 @@ def parse_page(page: fitz.Page, building: str, page_no: int, prev_page_res: dict
 
     return {
         "building": building, "page": page_no, "sheet_code": sheet_code, "axis": axis_name,
+        "header_text": header_text, "detected_floor": detected_floor,
         "is_continuation_table_only": False, "has_virtual_left_col": has_virtual_left,
         "columns": columns_info, "spans": beam_spans, "warnings": warnings,
     }

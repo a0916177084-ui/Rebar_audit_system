@@ -13,7 +13,7 @@ import argparse
 import json
 import re
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -86,6 +86,8 @@ def run_cross_check(
     cover_deduct: int = 10,
     small_beam_width: int = 25,
     web_depth_threshold: int = 90,
+    target_floor: str = "",
+    allow_small_beam_8cm: bool = True,
 ) -> dict[str, Any]:
     """核心交叉核對引擎，支援純 RC 模式 (mode='rc') 與 SRC 模式 (mode='src')"""
     is_src = (mode == "src") and bool(steel_data)
@@ -129,6 +131,32 @@ def run_cross_check(
     beam_rows: dict[str, list[dict[str, Any]]] = {bk: [] for bk in bldg_keys}
     shop_beam_names: dict[str, set[str]] = {bk: set() for bk in bldg_keys}
     shop_end_records: dict[tuple[str, str], dict[str, Any]] = {}
+    floor_warnings: list[dict[str, str]] = []
+
+    # 後端 PDF 頁首樓層複檢警示（防呆避免拿錯樓層配筋表比對）
+    norm_target_fl = norm_floor(target_floor) if target_floor else ""
+    if norm_target_fl:
+        for bldg, pages in shop_data.items():
+            fl_counter = Counter(p.get("detected_floor", "") for p in pages if p.get("detected_floor"))
+            if not fl_counter:
+                continue
+            pdf_fl = fl_counter.most_common(1)[0][0]
+            if norm_floor(pdf_fl) != norm_target_fl:
+                msg = (
+                    f"{bldg} 施工圖頁首標示為 '{norm_floor(pdf_fl)}'，但本次核對目標樓層設定為 '{norm_target_fl}'，"
+                    f"請確認是否選錯樓層以免比對到錯誤配筋表"
+                )
+                print(f"[run_audit][WARNING] {msg}")
+                floor_warnings.append({
+                    "building": bldg,
+                    "pdf_floor": norm_floor(pdf_fl),
+                    "target_floor": norm_target_fl,
+                    "message": msg,
+                })
+                add_issue(
+                    "高", bldg, 1, "-", "(全棟)", "樓層設定疑似不符",
+                    f"PDF頁首標示 {norm_floor(pdf_fl)}", f"目標樓層設定 {norm_target_fl}", msg,
+                )
 
     for bldg, pages in shop_data.items():
         for pg in pages:
@@ -223,10 +251,44 @@ def run_cross_check(
                         add_issue("高", bldg, pno, axis, raw_bn, "下層支數不符", f"{sp_bot} ({'/'.join(sp['table_bot_raw'])})", f"{st_bot} ({'/'.join(st['bot_exprs'])})", f"施工圖下層支數(左/中/右) {sp_bot} 與結構圖 {st_bot} 不符")
                         row_notes.append(f"下層支數不符({sp_bot} vs {st_bot})")
 
-                # 3. 施工圖內部圖面主筋線段加總核對
+                # 3. 施工圖內部圖面主筋線段加總核對（含短跨負搭接重疊出料相符判定）
+                def is_short_span_neg_lap_overlap(
+                    geom: dict[str, Any],
+                    tbl_cnt: list[int],
+                    has_neg_lap: bool,
+                    left_end_layer: dict[str, Any],
+                    right_end_layer: dict[str, Any],
+                ) -> bool:
+                    if not has_neg_lap:
+                        return False
+                    g_cnt = geom["counts"]
+                    if not (len(tbl_cnt) == 3 and len(g_cnt) == 3):
+                        return False
+                    if not all(t > 0 and g == 2 * t for g, t in zip(g_cnt, tbl_cnt)):
+                        return False
+                    if geom["mid_both_sides"][0] != geom["mid_both_sides"][1]:
+                        return False
+                    return left_end_layer["ac"] >= tbl_cnt[0] and right_end_layer["ac"] >= tbl_cnt[2]
+
                 gt, gb = sp["geom_top"], sp["geom_bot"]
                 top_sum_ok = (gt["counts"] == sp["table_top_counts"] and gt["mid_both_sides"][0] == gt["mid_both_sides"][1])
+                top_neg_lap_ok = (not top_sum_ok) and is_short_span_neg_lap_overlap(
+                    gt, sp["table_top_counts"], sp.get("top_has_neg_lap", False),
+                    sp["left_end"]["top"], sp["right_end"]["top"],
+                )
+                if top_neg_lap_ok:
+                    top_sum_ok = True
+                    row_notes.append("上層短跨負搭接重疊出料(實繪2倍)")
+
                 bot_sum_ok = (gb["counts"] == sp["table_bot_counts"] and gb["mid_both_sides"][0] == gb["mid_both_sides"][1])
+                bot_neg_lap_ok = (not bot_sum_ok) and is_short_span_neg_lap_overlap(
+                    gb, sp["table_bot_counts"], sp.get("bot_has_neg_lap", False),
+                    sp["left_end"]["bot"], sp["right_end"]["bot"],
+                )
+                if bot_neg_lap_ok:
+                    bot_sum_ok = True
+                    row_notes.append("下層短跨負搭接重疊出料(實繪2倍)")
+
                 if top_sum_ok and bot_sum_ok:
                     row_flags["geom_sum"] = "相符"
                 else:
@@ -244,13 +306,16 @@ def run_cross_check(
                     exp_w, exp_h = sp["width"] - cover_deduct, sp["depth"] - cover_deduct
                     s0 = sp["stirrups"][0]
                     if s0["w"] != exp_w or s0["h"] != exp_h:
-                        stir_ok = False
                         dw, dh = sp["width"] - s0["w"], sp["depth"] - s0["h"]
                         is_small_ex = (sp["width"] <= small_beam_width and dw == 8 and dh == cover_deduct)
-                        sev = "中" if is_small_ex else "高"
-                        ex_txt = "（小梁寬≤25cm採單邊4cm保護層減8cm，請確認是否符合工地標準）" if is_small_ex else ""
-                        add_issue(sev, bldg, pno, axis, raw_bn, f"箍筋尺寸不符(-{cover_deduct}cm規則)", f"{s0['size']} ({s0['w']}x{s0['h']})", f"依斷面 {sp['width']}x{sp['depth']} 應為 ({exp_w}x{exp_h})", f"箍筋長寬差值為(寬減{dw}cm, 深減{dh}cm)，與「各減{cover_deduct}cm」不符{ex_txt}")
-                        row_notes.append(f"箍筋尺寸({s0['w']}x{s0['h']} vs {exp_w}x{exp_h})")
+                        if is_small_ex and allow_small_beam_8cm:
+                            row_notes.append("小梁4cm保護層(寬減8cm)")
+                        else:
+                            stir_ok = False
+                            sev = "中" if is_small_ex else "高"
+                            ex_txt = "（小梁寬≤25cm採單邊4cm保護層減8cm，請確認是否符合工地標準）" if is_small_ex else ""
+                            add_issue(sev, bldg, pno, axis, raw_bn, f"箍筋尺寸不符(-{cover_deduct}cm規則)", f"{s0['size']} ({s0['w']}x{s0['h']})", f"依斷面 {sp['width']}x{sp['depth']} 應為 ({exp_w}x{exp_h})", f"箍筋長寬差值為(寬減{dw}cm, 深減{dh}cm)，與「各減{cover_deduct}cm」不符{ex_txt}")
+                            row_notes.append(f"箍筋尺寸({s0['w']}x{s0['h']} vs {exp_w}x{exp_h})")
 
                     if st is not None and st["stirrups"]:
                         ref_st_sizes = sorted(set(x["size"] for x in st["stirrups"]))
@@ -271,7 +336,16 @@ def run_cross_check(
                             or (len(ref_spcs) == 3 and len(shop_spcs) == 2 and ((ref_spcs[0] == ref_spcs[1] and shop_spcs == [ref_spcs[0], ref_spcs[2]]) or (ref_spcs[1] == ref_spcs[2] and shop_spcs == [ref_spcs[0], ref_spcs[1]])))
                             or (len(ref_spcs) == 3 and len(shop_spcs) == 1 and ref_spcs[0] == ref_spcs[1] == ref_spcs[2] and shop_spcs[0] == ref_spcs[0])
                         )
-                        if not spc_match:
+                        is_cantilever = bool(re.match(r"^(?:CB|CG|Cb|Cg)\d*", bn))
+                        spc_rev_match = (
+                            len(shop_spcs) >= 2
+                            and len(shop_spcs) == len(ref_spcs)
+                            and shop_spcs == list(reversed(ref_spcs))
+                            and (page_beam_counts[bn] >= 2 or is_cantilever)
+                        )
+                        if not spc_match and spc_rev_match:
+                            row_notes.append("箍筋間距對稱鏡像")
+                        elif not spc_match:
                             stir_ok = False
                             add_issue("高", bldg, pno, axis, raw_bn, "箍筋間距/雙箍形式不符", fmt_spcs(shop_spcs), fmt_spcs(ref_spcs), f"施工圖箍筋間距/單雙箍 {fmt_spcs(shop_spcs)} 與結構圖 {fmt_spcs(ref_spcs)} 不符")
                             row_notes.append("箍筋間距/雙箍不符")
@@ -456,6 +530,7 @@ def run_cross_check(
         "beam_rows": beam_rows,
         "coupler_rows": coupler_rows,
         "plan_compare_rows": plan_compare_rows,
+        "floor_warnings": floor_warnings,
     }
 
 
@@ -734,6 +809,7 @@ def main() -> int:
     parser.add_argument("--cover-deduct", type=int, default=10, help="箍筋長寬扣除值（cm，預設 10）")
     parser.add_argument("--small-beam-width", type=int, default=25, help="小梁寬度保護層例外門檻（cm，預設 25）")
     parser.add_argument("--web-depth", type=int, default=90, help="強制配置腰筋之梁深門檻（cm，預設 90）")
+    parser.add_argument("--allow-small-beam-8cm", action=argparse.BooleanOptionalAction, default=True, help="小梁（寬<=small-beam-width）採寬減8cm/深減10cm是否直接視為相符（預設啟用）")
     parser.add_argument("--out-xlsx", required=True, help="輸出 Excel 報告完整路徑")
     parser.add_argument("--out-json", default=None, help="選用：輸出結構化 JSON 結果路徑")
     args = parser.parse_args()
@@ -790,6 +866,8 @@ def main() -> int:
         cover_deduct=args.cover_deduct,
         small_beam_width=args.small_beam_width,
         web_depth_threshold=args.web_depth,
+        target_floor=floor,
+        allow_small_beam_8cm=args.allow_small_beam_8cm,
     )
     export_excel(result, Path(args.out_xlsx), args.project, floor, args.cover_deduct)
 

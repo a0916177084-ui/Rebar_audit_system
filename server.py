@@ -201,6 +201,7 @@ def execute_audit_job(run_id: str, run_dir: Path, meta: dict[str, Any]) -> None:
             beam_mode = params.get("mode") or "auto"
             small_bw = int(params.get("small_beam_width") or 25)
             web_depth = int(params.get("web_depth") or 90)
+            allow_small_8cm = bool(params.get("allow_small_beam_8cm", True))
 
             cmd.extend([
                 str(BEAM_ENGINE),
@@ -211,6 +212,7 @@ def execute_audit_job(run_id: str, run_dir: Path, meta: dict[str, Any]) -> None:
                 "--cover-deduct", str(cover_deduct),
                 "--small-beam-width", str(small_bw),
                 "--web-depth", str(web_depth),
+                "--allow-small-beam-8cm" if allow_small_8cm else "--no-allow-small-beam-8cm",
                 "--out-xlsx", str(out_xlsx),
                 "--out-json", str(out_json),
             ])

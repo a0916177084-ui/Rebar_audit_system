@@ -48,6 +48,58 @@
     return "";
   }
 
+  function normFloorClient(raw) {
+    const t = String(raw || "").trim().toUpperCase().replace(/FL/g, "F");
+    return /^\d+$/.test(t) ? `${t}F` : t;
+  }
+
+  function guessFloorFromFilename(filename) {
+    const m = String(filename || "").match(/(?:^|[^A-Za-z0-9])(B\d+FL?|\d+FL?|R\d*FL?|RHF|PRF)(?![A-Za-z0-9])/i);
+    return m ? normFloorClient(m[1]) : "";
+  }
+
+  function getDetectedPdfFloors(scope) {
+    const arr = fileStore[scope]?.shop_pdf || [];
+    const floors = new Set();
+    for (const it of arr) {
+      const fl = guessFloorFromFilename(it.file?.name || "");
+      if (fl) floors.add(fl);
+    }
+    return Array.from(floors);
+  }
+
+  function syncFloorFromUploads(scope) {
+    const inputEl = scope === "col" ? $("#colFloor") : $("#beamFloor");
+    const hintEl = scope === "col" ? $("#colFloorHint") : $("#beamFloorHint");
+    if (!inputEl || !hintEl) return;
+
+    const detected = getDetectedPdfFloors(scope);
+    const curVal = normFloorClient(inputEl.value);
+    hintEl.classList.remove("warn", "ok");
+
+    if (!detected.length) {
+      hintEl.textContent = "";
+      return;
+    }
+    if (detected.length > 1) {
+      hintEl.textContent = `⚠ 偵測到不同樓層檔名（${detected.join("、")}），請確認目標樓層`;
+      hintEl.classList.add("warn");
+      return;
+    }
+    const detFl = detected[0];
+    if (!curVal) {
+      inputEl.value = detFl;
+      hintEl.textContent = `✓ 已依檔名自動帶入 ${detFl}`;
+      hintEl.classList.add("ok");
+    } else if (curVal !== detFl) {
+      hintEl.textContent = `⚠ 上傳檔名含 ${detFl}，與目前設定 ${curVal} 不符！`;
+      hintEl.classList.add("warn");
+    } else {
+      hintEl.textContent = `✓ 與上傳檔名樓層相符（${detFl}）`;
+      hintEl.classList.add("ok");
+    }
+  }
+
   // ===================== 頂部分頁與環境偵測 =====================
   function switchMainTab(tabName) {
     $$(".main-tab").forEach((btn) => {
@@ -95,6 +147,7 @@
       }
     }
     renderFileList(scope, slot);
+    if (slot === "shop_pdf") syncFloorFromUploads(scope);
   }
 
   function renderFileList(scope, slot) {
@@ -188,6 +241,7 @@
         const { scope, slot, idx } = delBtn.dataset;
         fileStore[scope][slot].splice(Number(idx), 1);
         renderFileList(scope, slot);
+        if (slot === "shop_pdf") syncFloorFromUploads(scope);
         return;
       }
       const clrBtn = e.target.closest("[data-clear-slot]");
@@ -208,10 +262,17 @@
 
     $("#btnResetCol").addEventListener("click", () => {
       Object.keys(fileStore.col).forEach((k) => { fileStore.col[k].length = 0; renderFileList("col", k); });
+      $("#colFloor").value = "";
+      syncFloorFromUploads("col");
     });
     $("#btnResetBeam").addEventListener("click", () => {
       Object.keys(fileStore.beam).forEach((k) => { fileStore.beam[k].length = 0; renderFileList("beam", k); });
+      $("#beamFloor").value = "";
+      syncFloorFromUploads("beam");
     });
+
+    $("#colFloor").addEventListener("input", () => syncFloorFromUploads("col"));
+    $("#beamFloor").addEventListener("input", () => syncFloorFromUploads("beam"));
   }
 
   // ===================== 上傳並啟動核對任務 =====================
@@ -245,21 +306,36 @@
       if (!$("#beamFloor").value.trim()) return alert("請填寫目標樓層（例如 2F）！");
     }
 
+    const floorNorm = normFloorClient(isCol ? $("#colFloor").value : $("#beamFloor").value);
+    const detectedFloors = getDetectedPdfFloors(scope);
+    if (detectedFloors.length === 1 && floorNorm && floorNorm !== detectedFloors[0]) {
+      const ok = confirm(
+        `警告：您上傳的施工圖檔名顯示樓層為「${detectedFloors[0]}」，但目標樓層設定為「${floorNorm}」，可能導致比對到錯誤樓層的配筋表！\n\n確定仍要繼續執行嗎？（按「取消」可返回修改樓層）`
+      );
+      if (!ok) return;
+    } else if (detectedFloors.length > 1) {
+      const ok = confirm(
+        `警告：您上傳的施工圖檔名包含多個不同樓層（${detectedFloors.join("、")}），目前目標樓層設定為「${floorNorm}」。\n\n確定仍要繼續執行嗎？`
+      );
+      if (!ok) return;
+    }
+
     const params = isCol
       ? {
           project: $("#colProject").value.trim() || "未命名專案",
-          floor: $("#colFloor").value.trim().toUpperCase(),
-          prev_floor: $("#colPrevFloor").value.trim().toUpperCase(),
-          next_floor: $("#colNextFloor").value.trim().toUpperCase(),
+          floor: floorNorm,
+          prev_floor: normFloorClient($("#colPrevFloor").value),
+          next_floor: normFloorClient($("#colNextFloor").value),
           cover_deduct: Number($("#colCoverDeduct").value) || 10,
         }
       : {
           project: $("#beamProject").value.trim() || "未命名專案",
-          floor: $("#beamFloor").value.trim().toUpperCase(),
+          floor: floorNorm,
           mode: $("#beamMode").value,
           cover_deduct: Number($("#beamCoverDeduct").value) || 10,
           small_beam_width: Number($("#beamSmallW").value) || 25,
           web_depth: Number($("#beamWebD").value) || 90,
+          allow_small_beam_8cm: Boolean($("#beamAllowSmall8cm")?.checked),
         };
 
     btn.disabled = true;
@@ -371,6 +447,18 @@
     $("#resTypeBadge").textContent = sm.mode_label || (isCol ? "柱核對" : "梁核對");
     $("#resTitle").textContent = `${rm.project || ""} — ${rm.floor || ""} ${isCol ? "柱鋼筋" : "梁鋼筋"}核對結果`;
     $("#resSubtitle").textContent = `任務編號：${runId} ｜ 完成時間：${rm.finished_at || rm.created_at || ""}`;
+
+    const warnBox = $("#resFloorWarn");
+    if (warnBox) {
+      const fws = data.floor_warnings || [];
+      if (fws.length) {
+        warnBox.innerHTML = fws.map((w) => `⚠ ${esc(w.message)}`).join("<br>");
+        warnBox.classList.remove("hidden");
+      } else {
+        warnBox.textContent = "";
+        warnBox.classList.add("hidden");
+      }
+    }
 
     // 下載與開資料夾按鈕
     const dlHtml = (rm.downloads || []).map((d) => {

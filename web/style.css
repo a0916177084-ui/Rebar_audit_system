@@ -585,3 +585,46 @@ dialog.preview-dialog::backdrop {
 .dlg-issue-item.high { background: var(--red-50); border-color: #fca5a5; }
 .dlg-issue-item.med { background: var(--amber-50); border-color: #fcd34d; }
 .dlg-issue-item.ok { background: var(--green-50); border-color: #86efac; color: var(--green-700); font-weight: 700; }
+
+/* 樓層防呆提示與小梁保護層選項列 */
+.floor-hint {
+  font-size: 0.78rem;
+  min-height: 1.1em;
+  color: var(--slate-500);
+}
+.floor-hint.ok { color: var(--green-700); font-weight: 600; }
+.floor-hint.warn { color: var(--red-700); font-weight: 700; }
+
+.option-strip {
+  margin: -6px 0 18px;
+  padding: 10px 14px;
+  background: var(--slate-50);
+  border: 1px solid var(--slate-200);
+  border-radius: 8px;
+}
+.check-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--slate-700);
+  cursor: pointer;
+}
+.check-row input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--blue-600);
+  cursor: pointer;
+}
+
+.floor-warn-banner {
+  margin-top: 8px;
+  padding: 9px 13px;
+  border-radius: 8px;
+  background: var(--red-50);
+  border: 1px solid #fca5a5;
+  color: var(--red-700);
+  font-size: 0.9rem;
+  font-weight: 700;
+}

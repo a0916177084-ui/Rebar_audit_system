@@ -100,18 +100,61 @@ def parse_stirrup_token(txt: str) -> dict[str, Any] | None:
     }
 
 
-def collect_dxf_texts(doc: ezdxf.document.Drawing) -> list[dict[str, Any]]:
-    out = []
-    for e in doc.modelspace():
-        t = e.dxftype()
-        if t == "TEXT":
-            txt, p = e.dxf.text.strip(), e.dxf.insert
-        elif t == "MTEXT":
-            txt, p = e.plain_text().strip(), e.dxf.insert
+def collect_dxf_texts(
+    doc: ezdxf.document.Drawing,
+    expand_inserts: bool = False,
+    max_depth: int = 6,
+) -> list[dict[str, Any]]:
+    """收集 DXF 文字；當 expand_inserts=True 時以矩陣遞迴展開圖塊（INSERT）內文字與屬性"""
+    out: list[dict[str, Any]] = []
+
+    def append_entity_text(entity: Any, mat: Any) -> None:
+        et = entity.dxftype()
+        if et == "TEXT":
+            txt = entity.dxf.text.strip()
+            p = entity.dxf.insert
+        elif et == "MTEXT":
+            txt = entity.plain_text().strip()
+            p = entity.dxf.insert
         else:
-            continue
-        if txt:
-            out.append({"x": float(p.x), "y": float(p.y), "text": txt, "layer": e.dxf.layer})
+            return
+        if not txt:
+            return
+        if mat is not None:
+            p = mat.transform((float(p.x), float(p.y), 0.0))
+        out.append({"x": float(p.x), "y": float(p.y), "text": txt, "layer": entity.dxf.layer})
+
+    def walk_entities(entities: Any, mat: Any = None, depth: int = 0) -> None:
+        if depth > max_depth:
+            return
+        for e in entities:
+            t = e.dxftype()
+            if t in ("TEXT", "MTEXT"):
+                append_entity_text(e, mat)
+            elif expand_inserts and t == "INSERT":
+                try:
+                    # 讀取圖塊屬性文字（ATTRIB 已為外層座標系，僅需套用外層 mat）
+                    for att in e.attribs:
+                        txt = att.dxf.text.strip()
+                        if not txt:
+                            continue
+                        ap = att.dxf.insert
+                        if mat is not None:
+                            ap = mat.transform((float(ap.x), float(ap.y), 0.0))
+                        out.append({"x": float(ap.x), "y": float(ap.y), "text": txt, "layer": att.dxf.layer})
+                except Exception:
+                    pass
+                try:
+                    blk = doc.blocks.get(e.dxf.name)
+                    if blk is not None:
+                        # ezdxf Matrix44 為列向量慣例：先套用內層圖塊轉換再套用外層轉換
+                        ins_mat = e.matrix44()
+                        next_mat = ins_mat if mat is None else (ins_mat @ mat)
+                        walk_entities(blk, next_mat, depth + 1)
+                except Exception:
+                    pass
+
+    walk_entities(doc.modelspace())
     return out
 
 
@@ -179,6 +222,7 @@ def parse_schedule_dxf(dxf_path: Path, target_floor: str, source_tag: str | None
                 for (y, x0, x1, ly) in hlines
                 if (by + 80.0 <= y <= by + 175.0) and (x0 - 20.0 <= bx <= x1 + 20.0) and (150.0 <= x1 - x0 <= 950.0)
             ]
+            used_hl = bool(cand_hl)
             if cand_hl:
                 cell_x0 = min(c[0] for c in cand_hl)
                 cell_x1 = max(c[1] for c in cand_hl)
@@ -187,12 +231,23 @@ def parse_schedule_dxf(dxf_path: Path, target_floor: str, source_tag: str | None
                 if idx + 1 < len(row):
                     cell_x1 = min(cell_x1, row[idx + 1]["x"] - 20.0)
             else:
-                cell_x0 = max(bx - 250.0, (row[idx - 1]["x"] + bx) / 2.0) if idx > 0 else bx - 250.0
-                cell_x1 = min(bx + 420.0, row[idx + 1]["x"] - 120.0) if idx + 1 < len(row) else bx + 420.0
+                # 梁標題基準點約位於梁格左起 35%~38% 處，依同列相鄰標題間距 62% 動態切分並設安全上下限
+                if idx > 0:
+                    gap_l = bx - row[idx - 1]["x"]
+                    cell_x0 = max(bx - 340.0, row[idx - 1]["x"] + gap_l * 0.62)
+                else:
+                    cell_x0 = bx - 340.0
+                if idx + 1 < len(row):
+                    gap_r = row[idx + 1]["x"] - bx
+                    cell_x1 = min(bx + 540.0, bx + gap_r * 0.62)
+                else:
+                    cell_x1 = bx + 540.0
 
+            x_lo = (cell_x0 + 8.0) if used_hl else cell_x0
+            x_hi = (cell_x1 - 5.0) if used_hl else cell_x1
             cell_texts = [
                 t for t in texts
-                if (cell_x0 + 8.0 <= t["x"] <= cell_x1 - 5.0)
+                if (x_lo <= t["x"] <= x_hi)
                 and (by + 30.0 <= t["y"] <= by + 225.0)
                 and (parse_rebar_token(t["text"]) is not None or parse_stirrup_token(t["text"]) is not None)
             ]
@@ -268,41 +323,89 @@ def parse_schedule_dxf(dxf_path: Path, target_floor: str, source_tag: str | None
 def parse_plan_dxf(dxf_path: Path, target_floor: str, is_single_floor_file: bool = False) -> list[dict[str, Any]]:
     """
     從結構平面圖 DXF（或多層合圖如 S1A-01，或單層檢料流水號圖）擷取目標樓層之梁編號清單。
+    自動遞迴展開 INSERT 圖塊，並支援單層與多層合標（如 '3F~5F'、'11,14F'、'2F 縮柱層'）。
     """
-    doc = ezdxf.readfile(str(dxf_path))
-    texts = collect_dxf_texts(doc)
-    beam_pat = re.compile(r"^[BGbgFfCcWwSs]{1,3}\d+[a-zA-Z0-9]*$")
+    if not dxf_path.exists():
+        raise FileNotFoundError(f"找不到平面圖 DXF: {dxf_path}")
+    try:
+        doc = ezdxf.readfile(str(dxf_path))
+    except Exception as exc:
+        raise RuntimeError(f"無法讀取平面圖 DXF: {dxf_path} ({exc})") from exc
+
+    texts = collect_dxf_texts(doc, expand_inserts=True)
+    main_beam_layers = ("TC-TB", "TC-TG", "TB", "TG", "BEAM", "梁編號", "梁")
+    beam_name_pat = re.compile(r"(?:[BGbg]|FB|FG|CB|CG|WB|SB)\d+[a-zA-Z0-9]*")
+    floor_hdr_pat = re.compile(
+        r"^((?:B\d+F?|\d+F?|R\d*F?|RHF|PRF)(?:\s*[,、/~-]\s*(?:B\d+F?|\d+F?|R\d*F?|RHF|PRF))*)(?:\s*[\u4e00-\u9fff]*)$"
+    )
 
     y_min, y_max = -1e12, 1e12
     x_min, x_max = -1e12, 1e12
 
     if not is_single_floor_file:
-        # 尋找樓層標記（如 '1F', '2F', '3F'）計算目標樓層之 Y 範圍
         tf = norm_floor(target_floor)
-        fl_pts = []
+        fl_pts: list[tuple[float, float, str, str]] = []
         for t in texts:
             first_line = t["text"].splitlines()[0].strip().upper()
-            if re.fullmatch(r"(B\d+F|\d+F|R\d*F|RHF|PRF)(\s*[\u4e00-\u9fff]*)", first_line):
-                tok = re.match(r"^(B\d+F|\d+F|R\d*F|RHF|PRF)", first_line).group(1)
-                fl_pts.append((t["y"], tok, t["layer"]))
-        # 優先取同圖層出現最多次的樓層標記列
-        target_ys = [y for y, tok, ly in fl_pts if tok == tf]
-        if target_ys:
-            y_cur = sorted(target_ys)[0]
-            below = [y for y, tok, _ in fl_pts if y < y_cur - 1500]
-            above = [y for y, tok, _ in fl_pts if y > y_cur + 1500]
-            y_min = (max(below) + y_cur) / 2.0 if below else (y_cur - 6000.0)
-            y_max = (min(above) + y_cur) / 2.0 if above else (y_cur + 6000.0)
-            x_min, x_max = -2500.0, 8000.0
+            m_fl = floor_hdr_pat.match(first_line)
+            if not m_fl:
+                continue
+            spec = m_fl.group(1)
+            # 須包含 F 或 RHF/PRF，避免誤抓純數字或梁號（如 B101）
+            if not ("F" in spec or spec in ("RHF", "PRF")):
+                continue
+            fl_pts.append((t["x"], t["y"], spec, t["layer"]))
+
+        # 優先選取出現最多樓層標記的圖層（避免散落於註記圖層的文字干擾）
+        if fl_pts:
+            layer_counts: dict[str, int] = {}
+            for _, _, _, ly in fl_pts:
+                layer_counts[ly] = layer_counts.get(ly, 0) + 1
+            best_layer = max(layer_counts.items(), key=lambda kv: kv[1])[0]
+            best_pts = [p for p in fl_pts if p[3] == best_layer]
+            if any(floor_spec_includes(spec, tf) for _, _, spec, _ in best_pts):
+                active_pts = best_pts
+            else:
+                active_pts = fl_pts
+
+            # 至少存在 2 個不同位置的樓層標記才執行切層；否則視為單層圖掃描全圖
+            unique_pos = {(round(x / 500.0), round(y / 500.0)) for x, y, _, _ in active_pts}
+            target_pts = [p for p in active_pts if floor_spec_includes(p[2], tf)]
+            if len(unique_pos) >= 2 and target_pts:
+                x_cur, y_cur, _, _ = sorted(target_pts, key=lambda z: (z[1], z[0]))[0]
+                same_col = [p for p in active_pts if abs(p[0] - x_cur) <= 2000.0]
+                below = [p[1] for p in same_col if p[1] < y_cur - 1500.0]
+                above = [p[1] for p in same_col if p[1] > y_cur + 1500.0]
+                y_min = (max(below) + y_cur) / 2.0 if below else (y_cur - 6000.0)
+                y_max = (min(above) + y_cur) / 2.0 if above else (y_cur + 6000.0)
+
+                # 若同一 Y 帶有多欄樓層標記（水平排版，如 11,14F 與 12,13F），依左右鄰標記中點切 X
+                same_row = [p for p in active_pts if abs(p[1] - y_cur) <= 1500.0]
+                left_xs = [p[0] for p in same_row if p[0] < x_cur - 1500.0]
+                right_xs = [p[0] for p in same_row if p[0] > x_cur + 1500.0]
+                if left_xs or right_xs:
+                    x_min = (max(left_xs) + x_cur) / 2.0 if left_xs else -1e12
+                    x_max = (min(right_xs) + x_cur) / 2.0 if right_xs else 1e12
+                else:
+                    # 純垂直排版：以該 Y 帶主力梁圖層實際分布範圍 + 500 餘裕決定 X 範圍（自動排除遠處圖說表）
+                    band_beam_xs = [
+                        t["x"] for t in texts
+                        if y_min <= t["y"] <= y_max
+                        and t["layer"] in main_beam_layers
+                        and beam_name_pat.fullmatch(t["text"].strip())
+                    ]
+                    if len(band_beam_xs) >= 3:
+                        x_min = min(band_beam_xs) - 500.0
+                        x_max = max(band_beam_xs) + 500.0
 
     plan_beams = []
     for t in texts:
         if not (y_min <= t["y"] <= y_max and x_min <= t["x"] <= x_max):
             continue
-        if not is_single_floor_file and t["layer"] not in ("TC-TB", "TC-TG", "TB", "TG", "BEAM", "梁編號", "梁"):
+        if not is_single_floor_file and t["layer"] not in main_beam_layers:
             continue
         tok = t["text"].strip()
-        if not re.fullmatch(r"(?:[BGbg]|FB|FG|CB|CG|WB|SB)\d+[a-zA-Z0-9]*", tok):
+        if not beam_name_pat.fullmatch(tok):
             continue
         plan_beams.append({
             "beam_name": tok,
