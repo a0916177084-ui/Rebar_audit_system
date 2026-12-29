@@ -38,7 +38,7 @@
         <div class="card-head">
           <div>
             <h2>柱鋼筋施工圖交叉核對（純 RC / SRC 通用）</h2>
-            <p class="muted">自動將 .dwg 轉 .dxf（不修改原檔），依台灣耐震圍束區公式 <code>Lo = max(柱長邊, 1/6柱淨高Hn, 45cm)</code> 執行 7 大項核對，並產出 4 工作表 Excel 與 A4 圖文 PDF。</p>
+            <p class="muted">支援載入前一層／前兩層施工單自動加總跨層續接主筋（<code>本層 + 前層續接 = 結構圖支數</code>），並依台灣耐震圍束區公式 <code>Lo = max(柱長邊, 1/6柱淨高Hn, 45cm)</code> 執行 7 大項核對，產出 4 工作表 Excel 與 A4 圖文 PDF。</p>
           </div>
           <button type="button" class="btn btn-ghost" id="btnResetCol">清空重填</button>
         </div>
@@ -67,12 +67,12 @@
           </label>
         </div>
 
-        <div class="upload-grid three-col">
-          <!-- 柱施工圖 PDF -->
+        <div class="upload-grid two-col">
+          <!-- 本層柱施工圖 PDF -->
           <div class="upload-box" data-scope="col" data-slot="shop_pdf">
             <div class="upload-head">
               <span class="badge-req">必填</span>
-              <h3>1. 柱施工圖料單 (PDF)</h3>
+              <h3>1. 本層柱施工圖料單 (PDF)</h3>
             </div>
             <p class="upload-hint">拖曳檔案到此處，或點選上傳（支援單檔或多檔分棟）</p>
             <input type="file" id="colShopInput" accept=".pdf" multiple hidden />
@@ -80,11 +80,23 @@
             <div class="file-list" id="list-col-shop_pdf"></div>
           </div>
 
+          <!-- 前一層／前兩層柱施工圖 PDF（跨層續接用） -->
+          <div class="upload-box" data-scope="col" data-slot="prev_shop_pdf">
+            <div class="upload-head">
+              <span class="badge-opt">選填・續接</span>
+              <h3>2. 前一層／前兩層柱施工圖 (PDF)</h3>
+            </div>
+            <p class="upload-hint">非起底層請上傳前一層（或前兩層）施工單，系統依鋼筋長度自動計入續接至本層之支數（可多檔）</p>
+            <input type="file" id="colPrevShopInput" accept=".pdf" multiple hidden />
+            <button type="button" class="btn btn-outline btn-sm pick-btn" data-for="colPrevShopInput">選擇前層 PDF 檔案</button>
+            <div class="file-list" id="list-col-prev_shop_pdf"></div>
+          </div>
+
           <!-- 結構柱配筋圖 S3A -->
           <div class="upload-box" data-scope="col" data-slot="s3a">
             <div class="upload-head">
               <span class="badge-req">必填</span>
-              <h3>2. 結構柱配筋圖 S3A (.dwg/.dxf)</h3>
+              <h3>3. 結構柱配筋圖 S3A (.dwg/.dxf)</h3>
             </div>
             <p class="upload-hint">可多選分棟圖（系統自動辨識 A棟/B棟 標籤，亦可手動修改）</p>
             <input type="file" id="colS3aInput" accept=".dwg,.dxf" multiple hidden />
@@ -96,9 +108,9 @@
           <div class="upload-box" data-scope="col" data-slot="plan">
             <div class="upload-head">
               <span class="badge-opt">選填</span>
-              <h3>3. 結構平面圖 S1A (.dwg/.dxf)</h3>
+              <h3>4. 結構平面圖 S1A (.dwg/.dxf)</h3>
             </div>
-            <p class="upload-hint">上傳後可自動比對 2F 平面漏／多柱清單</p>
+            <p class="upload-hint">上傳後可自動比對該層平面漏／多柱清單</p>
             <input type="file" id="colPlanInput" accept=".dwg,.dxf" hidden />
             <button type="button" class="btn btn-outline btn-sm pick-btn" data-for="colPlanInput">選擇 S1A 圖檔</button>
             <div class="file-list" id="list-col-plan"></div>

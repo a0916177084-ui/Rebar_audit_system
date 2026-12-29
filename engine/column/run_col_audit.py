@@ -65,6 +65,218 @@ def _split_labeled_path(spec: str, default_lbl: str = "") -> tuple[str, Path]:
     return default_lbl, Path(spec.strip())
 
 
+def _is_floor_like_label(lbl: str) -> bool:
+    """判斷標籤是否為樓層標記（如 2F、1F、B1F、2FL、-1、-2）"""
+    t = str(lbl or "").strip().upper()
+    return bool(re.fullmatch(r"(B\d+FL?|\d+FL?|R\d*FL?|PRF|RHF|-\d+)", t))
+
+
+def _split_prev_shop_spec(spec: str) -> tuple[str, str, Path]:
+    """
+    解析 --prev-shop-pdf 參數，支援：
+    - '2F=C:\\path\\2F-柱.pdf'  -> ('2F', '', Path)
+    - 'A棟=C:\\path\\2F-A棟.pdf' -> ('', 'A棟', Path)
+    - 'C:\\path\\2F-柱.pdf'     -> ('', '', Path)
+    """
+    if "=" in spec and not Path(spec).exists():
+        lbl, p_str = spec.split("=", 1)
+        lbl = lbl.strip()
+        p = Path(p_str.strip())
+        if _is_floor_like_label(lbl):
+            return parse_col_struct_dxf.norm_floor(lbl), "", p
+        return "", lbl, p
+    return "", "", Path(spec.strip())
+
+
+def _bar_vertical_len(bar: dict[str, Any]) -> int:
+    """取得主筋有效垂直長度 (cm)，相容未含 vert_len 之舊版 parsed JSON"""
+    vl = bar.get("vert_len")
+    if isinstance(vl, (int, float)) and vl > 0:
+        return int(vl)
+    def _to_int(v: Any) -> int:
+        if isinstance(v, (int, float)):
+            return int(v)
+        m = re.search(r"(\d+)", str(v or ""))
+        return int(m.group(1)) if m else 0
+    a_v = _to_int(bar.get("a_len"))
+    b_v = _to_int(bar.get("b_len"))
+    if max(a_v, b_v) > 0:
+        return max(a_v, b_v)
+    return _to_int(bar.get("total_len"))
+
+
+def _prepare_prev_floors(
+    prev_shop_entries: list[tuple[str, str, Path, list[dict[str, Any]]]],
+    target_floor: str,
+    prev_floor: str = "",
+    prev2_floor: str = "",
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """
+    將一或多份前層施工圖解析資料依樓層差距 Δ (>=1) 分組整理：
+    回傳 (prev_floors_ordered, prev_pdf_meta_list, floor_warnings)
+    """
+    tgt_norm = parse_col_struct_dxf.norm_floor(target_floor)
+    groups: dict[int, dict[str, Any]] = {}
+    pdf_meta: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+
+    for floor_override, default_bldg, pdf_path, parsed_cols in prev_shop_entries:
+        if not parsed_cols:
+            warnings.append({
+                "scope": "prev_shop_pdf",
+                "file": pdf_path.name,
+                "message": f"前層施工圖 {pdf_path.name} 未解析出任何柱資料，已略過。",
+            })
+            continue
+
+        # 依單頁內樓層或覆寫標籤逐頁分派
+        file_floors_used: set[str] = set()
+        file_deltas: set[int] = set()
+        skipped_fls: set[str] = set()
+
+        for col in parsed_cols:
+            raw_fl = floor_override or col.get("pdf_floor") or ""
+            fl_norm = parse_col_struct_dxf.norm_floor(raw_fl)
+            delta = parse_col_struct_dxf.compute_floor_delta(fl_norm, tgt_norm, prev_floor, prev2_floor)
+            if delta is None or delta <= 0:
+                skipped_fls.add(fl_norm or "未知")
+                continue
+
+            if fl_norm.startswith("-"):
+                # 若使用者以相對標籤 '-1' / '-2' 指定，顯示名稱退回推算樓層或 PDF 樓層
+                disp_fl = parse_col_struct_dxf.norm_floor(col.get("pdf_floor") or (prev_floor if delta == 1 else (prev2_floor if delta == 2 else fl_norm)))
+            else:
+                disp_fl = fl_norm
+
+            grp = groups.setdefault(delta, {
+                "delta": delta,
+                "floor": disp_fl,
+                "floors_seen": [],
+                "cols": [],
+                "by_id": {},
+                "by_bldg_id": {},
+                "std_h": 320,
+            })
+            if disp_fl and disp_fl not in grp["floors_seen"]:
+                grp["floors_seen"].append(disp_fl)
+            grp["cols"].append(col)
+            cid = col["col_id"]
+            bldg = col.get("building") or default_bldg or ""
+            grp["by_id"][cid] = col
+            if bldg:
+                grp["by_bldg_id"][(bldg, cid)] = col
+
+            file_floors_used.add(disp_fl)
+            file_deltas.add(delta)
+
+        if skipped_fls:
+            warnings.append({
+                "scope": "prev_shop_pdf",
+                "file": pdf_path.name,
+                "message": (
+                    f"前層施工圖 {pdf_path.name} 偵測樓層為 {'、'.join(sorted(skipped_fls))}，"
+                    f"非目標樓層 {tgt_norm} 之以下樓層，已略過續接計算。"
+                ),
+            })
+
+        pdf_meta.append({
+            "name": pdf_path.name,
+            "floors": sorted(file_floors_used),
+            "deltas": sorted(file_deltas),
+            "pages": len(parsed_cols),
+            "active": bool(file_deltas),
+        })
+
+    ordered = sorted(groups.values(), key=lambda g: g["delta"])
+    for g in ordered:
+        fh_counts = Counter(c.get("floor_h") for c in g["cols"] if c.get("floor_h"))
+        g["std_h"] = fh_counts.most_common(1)[0][0] if fh_counts else 320
+        if g["floors_seen"]:
+            g["floor"] = g["floors_seen"][0]
+
+    return ordered, pdf_meta, warnings
+
+
+def calc_carryover_bars_for_col(
+    cid: str,
+    bldg: str,
+    target_col: dict[str, Any],
+    target_std_h: int,
+    prev_floors_ordered: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """
+    計算前一層（Δ=1）、前兩層（Δ=2）或更早層施工單中延伸進入目標樓層之柱主筋：
+    門檻公式：T_Δ = sum(H_0 .. H_{Δ-1}) + 0.5 * H_Δ
+    只要前層單支主筋垂直長度 vert_len >= T_Δ，即計入目標樓層主筋。
+    """
+    by_delta = {g["delta"]: g for g in prev_floors_ordered}
+    carryover_bd: dict[str, int] = {}
+    carryover_by_floor: dict[str, int] = {}
+    details: list[dict[str, Any]] = []
+    missing_floors: list[str] = []
+
+    for g in prev_floors_ordered:
+        delta = g["delta"]
+        fl = g["floor"]
+        src_col = g["by_bldg_id"].get((bldg, cid)) or g["by_id"].get(cid)
+        if not src_col:
+            missing_floors.append(fl)
+            continue
+
+        heights: list[int] = []
+        # H_0：前層起算層樓高
+        heights.append(int(src_col.get("floor_h") or g.get("std_h") or target_std_h))
+        # H_1 .. H_{Δ-1}：中間經過層樓高
+        for step in range(1, delta):
+            mid_delta = delta - step
+            mid_g = by_delta.get(mid_delta)
+            mid_h = None
+            if mid_g:
+                mid_col = mid_g["by_bldg_id"].get((bldg, cid)) or mid_g["by_id"].get(cid)
+                if mid_col and mid_col.get("floor_h"):
+                    mid_h = int(mid_col["floor_h"])
+                elif mid_g.get("std_h"):
+                    mid_h = int(mid_g["std_h"])
+            if not mid_h and step == 1 and src_col.get("next_floor_h"):
+                mid_h = int(src_col["next_floor_h"])
+            heights.append(mid_h or int(target_std_h))
+        # H_Δ：目標層樓高
+        heights.append(int(target_col.get("floor_h") or target_std_h))
+
+        threshold = sum(heights[:delta]) + 0.5 * heights[delta]
+
+        for bar in src_col.get("main_bars", []):
+            qty = int(bar.get("qty") or 0)
+            sz = str(bar.get("size") or "").strip()
+            v_len = _bar_vertical_len(bar)
+            if qty > 0 and sz and v_len >= threshold:
+                carryover_bd[sz] = carryover_bd.get(sz, 0) + qty
+                carryover_by_floor[fl] = carryover_by_floor.get(fl, 0) + qty
+                details.append({
+                    "floor": fl,
+                    "delta": delta,
+                    "size": sz,
+                    "len": v_len,
+                    "qty": qty,
+                    "threshold": int(round(threshold)),
+                })
+
+    carryover_qty = sum(carryover_bd.values())
+    if carryover_by_floor:
+        summary_str = " + ".join(f"{fl}續接{q}支" for fl, q in carryover_by_floor.items())
+    else:
+        summary_str = "無"
+
+    return {
+        "carryover_qty": carryover_qty,
+        "carryover_breakdown": carryover_bd,
+        "carryover_by_floor": carryover_by_floor,
+        "carryover_details": details,
+        "carryover_summary": summary_str,
+        "missing_in_prev_floors": missing_floors,
+    }
+
+
 def ensure_dxf(src_path: Path, dxf_dir: Path, accore: str | None = None) -> Path:
     """若輸入為 .dwg 則自動透過 dwg_to_dxf 轉存於 dxf_dir；若已為 .dxf 則直接回傳"""
     if not src_path.exists():
@@ -138,8 +350,29 @@ def run_cross_check(
     cover_deduct: int = 10,
     std_floor_h: int | None = None,
     shop_pdf_names: list[str] | None = None,
+    prev_shop_groups: list[dict[str, Any]] | None = None,
+    prev_pdf_meta: list[dict[str, Any]] | None = None,
+    floor_warnings: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     shop_by_id: dict[str, dict[str, Any]] = {c["col_id"]: c for c in shop_list}
+    prev_groups = prev_shop_groups or []
+    has_prev_pdfs = bool(prev_groups)
+    floor_warnings_all: list[dict[str, Any]] = list(floor_warnings or [])
+
+    # 檢查目標樓層施工圖 PDF 內頁標示樓層是否與參數相符
+    tgt_norm = parse_col_struct_dxf.norm_floor(floor)
+    mismatched_target_pages: dict[str, set[str]] = {}
+    for c in shop_list:
+        pf = parse_col_struct_dxf.norm_floor(c.get("pdf_floor") or "")
+        if pf and tgt_norm and pf != tgt_norm:
+            src = c.get("source_pdf") or "施工圖"
+            mismatched_target_pages.setdefault(src, set()).add(pf)
+    for src, fls in mismatched_target_pages.items():
+        floor_warnings_all.append({
+            "scope": "shop_pdf",
+            "file": src,
+            "message": f"本層施工圖 {src} 內頁標示樓層為 {'、'.join(sorted(fls))}，與設定目標樓層 {tgt_norm} 不符，請確認！",
+        })
 
     # 自動偵測本層標準樓高眾數（供識別降版／挑高例外柱）
     if std_floor_h is None:
@@ -236,32 +469,121 @@ def run_cross_check(
                 f"請檢料廠商將 {cid} 斷面修正為 {tw}x{td} 並同步修正外箍與繫筋。"
             ))
 
-        # ===== 項目 3：主筋號數、支數與實繪顆數 =====
+        # ===== 項目 3：主筋號數、支數、跨層續接加總與實繪顆數 =====
         hdr_rb_sz = sc.get("hdr_rebar_size", "")
         hdr_rb_qty = sc.get("hdr_rebar_qty")
-        sum_rb_qty = sc.get("main_qty_sum")
+        cur_bd: dict[str, int] = {}
+        for mb in sc.get("main_bars", []):
+            msz = str(mb.get("size") or "").strip()
+            mqty = int(mb.get("qty") or 0)
+            if msz and mqty > 0:
+                cur_bd[msz] = cur_bd.get(msz, 0) + mqty
+        cur_qty = sum(cur_bd.values())
         shop_rb_sizes = sc.get("main_sizes", [])
         st_rb_sz = f_cur.get("rebar_size", "")
         st_rb_qty = f_cur.get("rebar_qty")
         st_dots = f_cur.get("drawn_rebar_dots")
+        f_cur_bd: dict[str, int] = f_cur.get("rebar_breakdown", {})
+
+        co_info = calc_carryover_bars_for_col(cid, bldg, sc, std_floor_h, prev_groups) if has_prev_pdfs else {
+            "carryover_qty": 0,
+            "carryover_breakdown": {},
+            "carryover_by_floor": {},
+            "carryover_details": [],
+            "carryover_summary": "無",
+            "missing_in_prev_floors": [],
+        }
+        co_qty = co_info["carryover_qty"]
+        co_bd = co_info["carryover_breakdown"]
+
+        eff_bd: dict[str, int] = dict(cur_bd)
+        for sz_k, q_v in co_bd.items():
+            eff_bd[sz_k] = eff_bd.get(sz_k, 0) + q_v
+        eff_qty = cur_qty + co_qty
+        eff_sizes = sorted(eff_bd.keys(), key=lambda s: -int(s[1:]) if s.startswith("#") and s[1:].isdigit() else 0)
+
+        co_detail_txt = "；".join(
+            f"{d['floor']} {d['size']} L={d['len']}×{d['qty']}支(門檻≥{d['threshold']})"
+            for d in co_info["carryover_details"]
+        )
+        miss_prev_txt = (
+            f"（提醒：{'、'.join(co_info['missing_in_prev_floors'])} 施工圖查無 {cid}）"
+            if co_info["missing_in_prev_floors"] else ""
+        )
 
         rebar_status = "相符"
-        if st_rb_sz and "+" not in st_rb_sz and (hdr_rb_sz != st_rb_sz or any(s != st_rb_sz for s in shop_rb_sizes)):
+        if st_rb_sz and "+" not in st_rb_sz and (hdr_rb_sz != st_rb_sz or any(s != st_rb_sz for s in (eff_sizes or shop_rb_sizes))):
             rebar_status = "號數不符"
             col_issues.append(make_issue(
                 cid, bldg, page, "高", "主筋號數不符",
-                f"表頭 {hdr_rb_sz} / 明細 {','.join(shop_rb_sizes)}", st_rb_sz,
+                f"表頭 {hdr_rb_sz} / 本層 {','.join(shop_rb_sizes)}" + (f" / 前層續接 {','.join(sorted(co_bd.keys()))}" if co_bd else ""),
+                st_rb_sz,
                 f"施工圖主筋號數與結構圖 {floor} ({st_rb_sz}) 不符。",
                 f"請檢料廠商將 {cid} 主筋號數修正為 {st_rb_sz}。"
             ))
-        if hdr_rb_qty != st_rb_qty or sum_rb_qty != st_rb_qty:
-            rebar_status = "支數不符"
-            col_issues.append(make_issue(
-                cid, bldg, page, "高", "主筋支數不符",
-                f"表頭 {hdr_rb_qty} 支 / 明細加總 {sum_rb_qty} 支", f"{st_rb_qty} 支（實繪 {st_dots} 顆）",
-                f"施工圖主筋表頭或明細加總支數與結構圖 {floor} ({st_rb_qty} 支) 不符。",
-                f"請檢料廠商修正 {cid} 主筋總支數為 {st_rb_qty} 支。"
-            ))
+
+        if has_prev_pdfs:
+            # 情境 1：已載入前一層／前兩層施工單，執行跨層續接加總嚴格核對
+            if hdr_rb_qty != st_rb_qty or eff_qty != st_rb_qty:
+                rebar_status = "支數不符（含前層續接）"
+                shop_desc = f"表頭 {hdr_rb_qty} 支 / 本層 {cur_qty} + {co_info['carryover_summary']} = {eff_qty} 支"
+                col_issues.append(make_issue(
+                    cid, bldg, page, "高", "主筋支數不符（含前層續接）",
+                    shop_desc,
+                    f"{st_rb_qty} 支（實繪 {st_dots} 顆）",
+                    (
+                        f"施工圖跨層續接加總為 {eff_qty} 支（本層 {cur_qty} 支 + 前層續接 {co_qty} 支），"
+                        f"與結構圖 {floor} ({st_rb_qty} 支) 不符。{miss_prev_txt}"
+                        + (f" 前層續接明細：{co_detail_txt}。" if co_detail_txt else " 本柱於前層未檢出延伸至此層之主筋。")
+                    ),
+                    f"請檢料廠商核對 {cid} 之本層與前層主筋支數／長度，使續接總支數等於 {st_rb_qty} 支。"
+                ))
+            elif f_cur_bd and eff_bd != f_cur_bd:
+                rebar_status = "異徑配比不符（含前層續接）"
+                eff_bd_str = " + ".join(f"{eff_bd[k]}-{k}" for k in eff_sizes)
+                col_issues.append(make_issue(
+                    cid, bldg, page, "高", "主筋異徑配比不符（含前層續接）",
+                    f"本層+前層 = {eff_bd_str}",
+                    f"{f_cur.get('rebar_raw', '')}（實繪 {st_dots} 顆）",
+                    (
+                        f"施工圖跨層續接各號數加總 ({eff_bd_str}) 與結構圖 {floor} ({f_cur.get('rebar_raw', '')}) 不符。"
+                        + (f" 前層續接明細：{co_detail_txt}。" if co_detail_txt else "")
+                    ),
+                    f"請檢料廠商修正 {cid} 主筋各號數支數配比，使符合結構圖 {f_cur.get('rebar_raw', '')}。"
+                ))
+            elif co_qty > 0:
+                rebar_status = f"相符（本層{cur_qty}+前層{co_qty}=共{eff_qty}）"
+            else:
+                rebar_status = "相符"
+        else:
+            # 情境 2／3：未載入前層施工單
+            if hdr_rb_qty == st_rb_qty and cur_qty == st_rb_qty:
+                # 起底層／單層完整配料（100% 向後相容）
+                rebar_status = "相符"
+            elif hdr_rb_qty == st_rb_qty and st_rb_qty is not None and 0 < cur_qty < st_rb_qty:
+                need_co = st_rb_qty - cur_qty
+                rebar_status = f"跨層續接待核（本層{cur_qty}／缺前層{need_co}）"
+                col_issues.append(make_issue(
+                    cid, bldg, page, "中", "主筋跨層續接待核（未載入前層施工單）",
+                    f"表頭 {hdr_rb_qty} 支 / 本層明細 {cur_qty} 支（尚差 {need_co} 支）",
+                    f"{st_rb_qty} 支（實繪 {st_dots} 顆）",
+                    (
+                        f"本層施工圖表頭與結構圖均為 {st_rb_qty} 支，本層明細僅列 {cur_qty} 支，尚有 {need_co} 支應由下層"
+                        f"（如 {prev_floor or '前一層'}）續接上來；因尚未上傳前層施工圖，無法自動加總驗證。"
+                    ),
+                    f"請補上傳前一層（{prev_floor or '前一層'}／前兩層）柱施工圖 PDF 重新執行跨層續接核對。"
+                ))
+            else:
+                rebar_status = "支數不符"
+                col_issues.append(make_issue(
+                    cid, bldg, page, "高", "主筋支數不符",
+                    f"表頭 {hdr_rb_qty} 支 / 明細加總 {cur_qty} 支",
+                    f"{st_rb_qty} 支（實繪 {st_dots} 顆）",
+                    f"施工圖主筋表頭或明細加總支數與結構圖 {floor} ({st_rb_qty} 支) 不符。",
+                    f"請檢料廠商修正 {cid} 主筋總支數為 {st_rb_qty} 支。"
+                ))
+
+        sum_rb_qty = cur_qty
 
         # ===== 項目 4：外箍（-cover_deduct）與上層縮柱固定箍 =====
         exp_ow = (tw - cover_deduct) if tw else 0
@@ -549,12 +871,14 @@ def run_cross_check(
 
         # ===== 項目 7：跨層異徑續接母套筒 =====
         f_prev_bd: dict[str, int] = f_prev.get("rebar_breakdown", {})
-        cur_sz_nums = [int(k[1:]) for k in f_cur.get("rebar_breakdown", {}).keys() if k.startswith("#") and k[1:].isdigit()]
+        cur_sz_nums = [int(k[1:]) for k in f_cur_bd.keys() if k.startswith("#") and k[1:].isdigit()]
         cur_min_sz = min(cur_sz_nums) if cur_sz_nums else 8
-        expected_mothers: dict[str, int] = {
-            sz: qty for sz, qty in f_prev_bd.items()
-            if sz.startswith("#") and sz[1:].isdigit() and int(sz[1:]) > cur_min_sz
-        }
+        expected_mothers: dict[str, int] = {}
+        for sz, qty in f_prev_bd.items():
+            if sz.startswith("#") and sz[1:].isdigit() and int(sz[1:]) > cur_min_sz:
+                exp_q = max(0, qty - max(f_cur_bd.get(sz, 0), co_bd.get(sz, 0)))
+                if exp_q > 0:
+                    expected_mothers[sz] = exp_q
         shop_mothers: dict[str, int] = sc.get("mother_couplers", {})
         coupler_status = "相符"
         if f_prev_bd and shop_mothers != expected_mothers:
@@ -563,7 +887,7 @@ def run_cross_check(
                 cid, bldg, page, "高", f"{prev_floor}→{floor}異徑續接母套筒不符",
                 str(shop_mothers) if shop_mothers else "無",
                 f"{expected_mothers}（依 {prev_floor} 主筋 {f_prev.get('rebar_raw','')} → {floor} {f_cur.get('rebar_raw','')}）",
-                f"結構圖 {prev_floor} 主筋為 {f_prev.get('rebar_raw','')}、{floor} 主筋為 {f_cur.get('rebar_raw','')}，應配異徑母套筒 {expected_mothers}，施工圖為 {shop_mothers}。",
+                f"結構圖 {prev_floor} 主筋為 {f_prev.get('rebar_raw','')}、{floor} 主筋為 {f_cur.get('rebar_raw','')}（前層貫穿扣除 {co_bd or '無'}），應配異徑母套筒 {expected_mothers}，施工圖為 {shop_mothers}。",
                 f"請檢料廠商修正 {cid} 異徑續接母套筒規格與支數為 {expected_mothers}。"
             ))
 
@@ -580,6 +904,11 @@ def run_cross_check(
         else:
             overall = "完全相符"
 
+        shop_rebar_display = (
+            f"{hdr_rb_qty}-{hdr_rb_sz}（本層{cur_qty}+前層{co_qty}=共{eff_qty}）"
+            if (has_prev_pdfs or co_qty > 0)
+            else f"{hdr_rb_qty}-{hdr_rb_sz}（加總{cur_qty}）"
+        )
         col_records.append({
             "col_id": cid, "building": bldg, "page": page, "seq": sc.get("seq", ""),
             "is_src": bool(st_wrap.get("is_src")),
@@ -587,7 +916,12 @@ def run_cross_check(
             "shop_section": f"{sw}x{sd}", "struct_section": f"{tw}x{td}",
             "struct_next_section": f"{fnw}x{fnd}" if fnw else "",
             "section_status": sec_status,
-            "shop_rebar": f"{hdr_rb_qty}-{hdr_rb_sz}（加總{sum_rb_qty}）",
+            "shop_rebar": shop_rebar_display,
+            "shop_rebar_current_qty": cur_qty,
+            "shop_rebar_carryover_qty": co_qty,
+            "shop_rebar_effective_qty": eff_qty,
+            "shop_rebar_carryover_summary": co_info["carryover_summary"],
+            "shop_rebar_carryover_details": co_info["carryover_details"],
             "struct_rebar": f"{st_rb_qty}-{st_rb_sz}（實繪{st_dots}）",
             "struct_prev_rebar": f_prev.get("rebar_raw", ""),
             "rebar_status": rebar_status,
@@ -636,7 +970,9 @@ def run_cross_check(
             "project": project, "floor": floor, "prev_floor": prev_floor, "next_floor": next_floor,
             "cover_deduct": cover_deduct, "std_floor_h": std_floor_h,
             "has_plan": has_plan, "shop_pdfs": shop_pdf_names or [],
+            "prev_shop_pdfs": prev_pdf_meta or [],
         },
+        "floor_warnings": floor_warnings_all,
         "summary": summary,
         "plan_audit": plan_audit_rows,
         "columns": col_records,
@@ -702,7 +1038,8 @@ def main() -> int:
     ap.add_argument("--floor", required=True, help="目標樓層（如 2F、5F、B1F）")
     ap.add_argument("--prev-floor", default="", help="下層樓層（省略則自動推算，用於核對異徑母套筒）")
     ap.add_argument("--next-floor", default="", help="上層樓層（省略則自動推算，用於核對縮柱固定箍）")
-    ap.add_argument("--shop-pdf", action="append", required=True, help="柱施工圖 PDF（可重複，支援 '棟別=路徑'）")
+    ap.add_argument("--shop-pdf", action="append", required=True, help="本層柱施工圖 PDF（可重複，支援 '棟別=路徑'）")
+    ap.add_argument("--prev-shop-pdf", action="append", default=[], help="前一層／前兩層柱施工圖 PDF（可重複，支援 '2F=路徑' 或 '棟別=路徑'）")
     ap.add_argument("--s3a", action="append", required=True, help="結構柱配筋圖 S3A（.dwg 或 .dxf，可重複，支援 '棟別=路徑'）")
     ap.add_argument("--plan", default="", help="結構平面圖 S1A（.dwg 或 .dxf，選填）")
     ap.add_argument("--dxf-dir", required=True, help="自動轉出之 DXF 存放資料夾（絕不修改原檔）")
@@ -722,13 +1059,38 @@ def main() -> int:
     auto_prev, auto_next = parse_col_struct_dxf.infer_adjacent_floors(args.floor)
     prev_fl = args.prev_floor or auto_prev
     next_fl = args.next_floor or auto_next
+    prev2_fl = parse_col_struct_dxf.infer_adjacent_floors(prev_fl)[0] if prev_fl else ""
 
-    # 1. 解析施工圖 PDF
+    # 1. 解析施工圖 PDF（含選填之前一層／前兩層續接施工圖 PDF，前層不裁圖以維持高速）
     shop_specs = [_split_labeled_path(s) for s in args.shop_pdf]
     shop_crop_dir = work_dir / "shop_crops"
     print(f"[1/5] 解析柱施工圖 PDF ({len(shop_specs)} 檔)...")
     shop_list = parse_col_shop_pdf.parse_shop_pdfs(shop_specs, crop_dir=shop_crop_dir)
     (work_dir / "col_shop_parsed.json").write_text(json.dumps(shop_list, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    prev_shop_entries: list[tuple[str, str, Path, list[dict[str, Any]]]] = []
+    if args.prev_shop_pdf:
+        print(f"[1/5] 解析前層續接施工圖 PDF ({len(args.prev_shop_pdf)} 檔)...")
+        all_prev_parsed: list[dict[str, Any]] = []
+        for raw_spec in args.prev_shop_pdf:
+            fl_ovr, bldg_lbl, p_pdf = _split_prev_shop_spec(raw_spec)
+            parsed_p = parse_col_shop_pdf.parse_shop_pdfs([(bldg_lbl, p_pdf)], crop_dir=None)
+            prev_shop_entries.append((fl_ovr, bldg_lbl, p_pdf, parsed_p))
+            all_prev_parsed.extend(parsed_p)
+        (work_dir / "col_prev_shop_parsed.json").write_text(
+            json.dumps(all_prev_parsed, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+    prev_floors_ordered, prev_pdf_meta, prev_warnings = _prepare_prev_floors(
+        prev_shop_entries, args.floor, prev_fl, prev2_fl
+    )
+    if prev_pdf_meta:
+        pm_txt = "、".join(
+            f"{m['name']}({'/'.join(m['floors']) if m['floors'] else '略過'})" for m in prev_pdf_meta
+        )
+        print(f"      已載入前層施工圖：{pm_txt}")
+    for w in prev_warnings:
+        print(f"      [警告] {w['message']}")
 
     # 2. 自動轉檔 DWG -> DXF 並解析 S3A / S1A
     print(f"[2/5] 準備結構圖 DXF（{args.floor}，含下層 {prev_fl} 與上層 {next_fl}）...")
@@ -764,6 +1126,9 @@ def main() -> int:
         cover_deduct=args.cover_deduct,
         std_floor_h=(args.std_floor_h or None),
         shop_pdf_names=[p.name for _, p in shop_specs],
+        prev_shop_groups=prev_floors_ordered,
+        prev_pdf_meta=prev_pdf_meta,
+        floor_warnings=prev_warnings,
     )
     res_json = work_dir / "col_cross_check_results.json"
     res_json.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")

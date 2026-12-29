@@ -107,11 +107,19 @@ def build_excel_report(data: dict[str, Any], out_xlsx: Path) -> None:
     ws1["A1"].alignment = al_c
     ws1.row_dimensions[1].height = 36
 
+    prev_pdfs = meta.get("prev_shop_pdfs", []) or []
+    prev_pdf_note = ""
+    if prev_pdfs:
+        pp_txt = "、".join(
+            f"{p.get('name','')}({'/'.join(p.get('floors',[])) or '未用'})" for p in prev_pdfs
+        )
+        prev_pdf_note = f" ｜ 前層續接施工圖：{pp_txt}"
+
     ws1.merge_cells("A2:J2")
     ws1["A2"].value = (
-        f"核對日期：{today_str} ｜ 施工圖：{shop_names} ｜ "
+        f"核對日期：{today_str} ｜ 施工圖：{shop_names}{prev_pdf_note} ｜ "
         f"耐震規範基準：圍束區 Lo = max(柱長邊, 1/6柱淨高Hn, 45cm) ｜ "
-        f"核對範圍：7 大項全項核對（繫筋僅核對數量與型式、不檢核個別長度）"
+        f"核對範圍：7 大項全項核對（含跨層續接主筋加總，繫筋僅核對數量與型式）"
     )
     ws1["A2"].font = f_sub
     ws1["A2"].alignment = al_l
@@ -223,7 +231,7 @@ def build_excel_report(data: dict[str, Any], out_xlsx: Path) -> None:
     s2_hdrs = [
         "棟別", "頁碼", "柱號", "總核對狀態",
         "施工斷面", f"結構{floor}斷面", f"結構{next_fl}斷面",
-        "施工主筋(表頭/加總)", f"結構{floor}主筋(實繪)", f"{prev_fl}主筋→異徑母套筒",
+        "施工主筋(本層+前層續接)", f"結構{floor}主筋(實繪)", f"{prev_fl}主筋→異徑母套筒",
         "施工外箍", "理論外箍(-10)", f"{next_fl}縮柱固定箍",
         "樓高H / 淨高Hn", "法定Lo / 實中央區", "耐震圍束區判定",
         "施工三段箍筋", "結構表三段箍筋",
@@ -264,6 +272,12 @@ def build_excel_report(data: dict[str, Any], out_xlsx: Path) -> None:
                     cell.fill = fill_med; cell.font = f_med
                 else:
                     cell.fill = fill_ok; cell.font = f_ok
+            if c_i == 8:
+                rb_st = str(c.get("rebar_status", ""))
+                if "不符" in rb_st:
+                    cell.fill = fill_high; cell.font = f_high
+                elif "待核" in rb_st:
+                    cell.fill = fill_med; cell.font = f_med
             if c_i == 21:
                 if "相符" in str(v):
                     cell.fill = fill_ok; cell.font = f_ok
@@ -274,7 +288,7 @@ def build_excel_report(data: dict[str, Any], out_xlsx: Path) -> None:
 
     ws2.freeze_panes = "D3"
     ws2.auto_filter.ref = f"A2:U{2 + len(columns)}"
-    set_col_widths(ws2, [8, 8, 9, 17, 10, 10, 10, 19, 18, 28, 15, 15, 26, 14, 17, 24, 21, 21, 21, 13, 28])
+    set_col_widths(ws2, [8, 8, 9, 17, 10, 10, 10, 28, 18, 28, 15, 15, 26, 14, 17, 24, 21, 21, 21, 13, 28])
 
     # ---------------- Sheet 3：繫筋型式與縮柱明細 ----------------
     ws3 = wb.create_sheet("繫筋型式與縮柱明細")
@@ -400,9 +414,16 @@ def _render_cover_clean(data: dict[str, Any], total_pages: int) -> Image.Image:
     f_td_b = load_font(17, bold=True)
 
     # 深綠/海軍藍專業抬頭
+    prev_pdfs = meta.get("prev_shop_pdfs", []) or []
+    prev_hdr = ""
+    if prev_pdfs:
+        pp_str = "、".join(f"{p.get('name','')}({'/'.join(p.get('floors',[]))})" for p in prev_pdfs if p.get("active", True))
+        if pp_str:
+            prev_hdr = f"   ｜   前層續接：{pp_str}"
+
     d.rectangle([0, 0, W, 168], fill=(17, 78, 59))
     d.text((64, 34), f"{project} — {floor} 柱鋼筋施工圖 核對合格確認單", fill=(255, 255, 255), font=f_h1)
-    d.text((64, 96), f"核對日期：{today_str}   ｜   檢核標的：{', '.join(meta.get('shop_pdfs', []))}（共 {len(cols)} 根柱）", fill=(209, 250, 229), font=f_sub)
+    d.text((64, 96), f"核對日期：{today_str}   ｜   檢核標的：{', '.join(meta.get('shop_pdfs', []))}{prev_hdr}（共 {len(cols)} 根柱）", fill=(209, 250, 229), font=f_sub)
     d.text((64, 126), "設計與規範基準：結構設計圖 S3A／S1A ＋ 耐震圍束區公式 Lo = max(柱長邊, 1/6柱淨高Hn, 45cm)", fill=(209, 250, 229), font=f_sub)
 
     kpis = [
@@ -419,25 +440,41 @@ def _render_cover_clean(data: dict[str, Any], total_pages: int) -> Image.Image:
         d.text((x0 + 22, sy + 44), val, fill=fg, font=f_kpi_v)
         d.text((x0 + 22, sy + 100), desc, fill=(51, 65, 85), font=load_font(16))
 
+    # 動態計算實際柱長邊、Hn 與實中央區範圍
+    long_sides = []
+    for c in cols:
+        dims = [int(x) for x in str(c.get("struct_section", "")).lower().split("x") if x.isdigit()]
+        if dims:
+            long_sides.append(max(dims))
+    ls_rng = f"{min(long_sides)}~{max(long_sides)}" if long_sides else "-"
+    lo_vals = [int(c.get("lo_cm", 0)) for c in cols if c.get("lo_cm")]
+    lo2_rng = f"{2 * min(lo_vals)}~{2 * max(lo_vals)}" if lo_vals else "-"
+    hn_vals = [int(c.get("hn_cm", 0)) for c in cols if c.get("hn_cm")]
+    hn_rng = f"{min(hn_vals)}~{max(hn_vals)}" if hn_vals else "-"
+    mid_vals = [int(c.get("real_mid_h", 0)) for c in cols]
+    mid_rng = f"{min(mid_vals)}~{max(mid_vals)}" if mid_vals else "0"
+    co_cnt = sum(1 for c in cols if (c.get("shop_rebar_carryover_qty") or 0) > 0)
+    co_note = f"（含跨層續接加總 {co_cnt} 根）" if co_cnt > 0 else ""
+
     # 圍束區 Lo 說明盒
     yb = 352
     d.rounded_rectangle([64, yb, W - 64, yb + 128], radius=10, fill=(240, 253, 244), outline=(22, 163, 74), width=2)
     d.text((86, yb + 12), "【總核對結論與耐震圍束區 Lo 驗算說明】", fill=(21, 128, 61), font=f_h2)
     lines = [
-        "1. 全部 24 根柱之柱位數量、斷面尺寸、主筋號數與總支數、跨層異徑母套筒、外箍(-10cm)、上層縮柱固定箍、直橫繫筋排數及斜向拉筋型式均 100% 相符。",
-        "2. 依結構標準圖附註第 3 條 Lo = max(柱長邊, Hn/6, 45cm)：本層柱長邊 120~140cm，上下圍束區 2×Lo = 240~280cm 已覆蓋全柱淨高 Hn（185~245cm，",
-        "   剩餘中央區 0~5cm < 間距 15cm），故施工圖全柱配置圍束區箍筋 #4@10 完全符合耐震設計規範，並無過度加密或錯料。",
+        f"1. 全部 {len(cols)} 根柱之柱位數量、斷面尺寸、主筋號數與總支數{co_note}、跨層異徑母套筒、外箍(-10cm)、上層縮柱固定箍、直橫繫筋排數及斜向拉筋型式均 100% 相符。",
+        f"2. 依結構標準圖附註 Lo = max(柱長邊, Hn/6, 45cm)：本層柱長邊 {ls_rng}cm，上下圍束區 2×Lo = {lo2_rng}cm，柱淨高 Hn = {hn_rng}cm，",
+        f"   實際剩餘中央區 {mid_rng}cm，所配置之箍筋間距與總層數均符合耐震設計規範，並無錯料。",
     ]
     for li, lt in enumerate(lines):
         d.text((86, yb + 48 + li * 25), lt, fill=(20, 83, 45), font=load_font(17))
 
-    # 全柱 24 根核對總表
+    # 全柱核對總表
     ty = 502
     d.text((64, ty), f"【{floor} 全部 {len(cols)} 根柱 7 大項與 Lo 驗算總表（全柱斷面對照附錄見第 2～{total_pages} 頁）】", fill=(15, 23, 42), font=f_h2)
     ty += 38
 
     col_xs = [64, 126, 192, 266, 366, 486, 610, 742, 896, 1084, 1272, 1424, W - 64]
-    hdrs = ["棟別", "頁碼", "柱號", "2F斷面", "主筋(實繪)", "母套筒", "外箍/縮柱箍", "樓高/Hn", "Lo / 實中央區", "施工三段箍筋", "繫筋(外/橫/縱/斜)", "結論"]
+    hdrs = ["棟別", "頁碼", "柱號", f"{floor}斷面", "主筋(實繪)", "母套筒", "外箍/縮柱箍", "樓高/Hn", "Lo / 實中央區", "施工三段箍筋", "繫筋(外/橫/縱/斜)", "結論"]
     d.rectangle([col_xs[0], ty, col_xs[-1], ty + 44], fill=(20, 58, 78))
     for i, h in enumerate(hdrs):
         tw = d.textlength(h, font=f_th)

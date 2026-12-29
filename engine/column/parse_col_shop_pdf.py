@@ -40,6 +40,66 @@ def extract_spans(page: fitz.Page) -> list[dict[str, Any]]:
     return spans
 
 
+def norm_floor(raw: str) -> str:
+    """正規化樓層字串（如 '3' -> '3F'、'2fl' -> '2F'、'b1f' -> 'B1F'）"""
+    fl = str(raw or "").strip().upper().replace("FL", "F")
+    if not fl:
+        return ""
+    if re.fullmatch(r"\d+", fl):
+        return f"{fl}F"
+    return fl
+
+
+def _parse_int_len(val: str) -> int:
+    """自長度欄位文字安全擷取整數 cm"""
+    t = str(val or "").strip()
+    if re.fullmatch(r"\d+", t):
+        return int(t)
+    m = re.search(r"(\d+)", t)
+    return int(m.group(1)) if m else 0
+
+
+def extract_page_floor(spans: list[dict[str, Any]], full_text: str, source_name: str = "") -> str:
+    """
+    辨識單頁柱施工圖所屬樓層：
+    1. 優先讀取左側標題欄『樓層』文字正下方之樓層字串
+    2. 次之比對左側標題欄或全文之 '3F-柱' 樣式
+    3. 最後退回以檔名辨識樓層
+    """
+    left_labels = [
+        s for s in spans
+        if s["x0"] < 140 and 180 <= s["yc"] <= 265 and "樓層" in s["text"]
+    ]
+    for lb in sorted(left_labels, key=lambda z: z["yc"]):
+        below = sorted(
+            [
+                s for s in spans
+                if s["x0"] < 140
+                and (lb["yc"] + 6.0 <= s["yc"] <= lb["yc"] + 40.0)
+                and re.fullmatch(r"(B\d+FL?|\d+FL?|R\d*FL?|PRF|RHF)", s["text"].strip(), re.IGNORECASE)
+            ],
+            key=lambda z: (z["yc"], z["x0"]),
+        )
+        if below:
+            return norm_floor(below[0]["text"])
+
+    left_txt = " ".join(s["text"] for s in spans if s["x0"] < 150)
+    for txt in (left_txt, full_text):
+        m = re.search(r"(B\d+FL?|\d+FL?|R\d*FL?|PRF|RHF)\s*[-－—]\s*柱", txt, re.IGNORECASE)
+        if m:
+            return norm_floor(m.group(1))
+
+    if source_name:
+        m_fn = re.search(
+            r"(?:^|[^A-Za-z0-9])(B\d+FL?|\d+FL?|R\d*FL?|PRF|RHF)(?![A-Za-z0-9])",
+            source_name,
+            re.IGNORECASE,
+        )
+        if m_fn:
+            return norm_floor(m_fn.group(1))
+    return ""
+
+
 def parse_column_page(
     page: fitz.Page,
     page_no: int,
@@ -50,6 +110,7 @@ def parse_column_page(
     """解析柱施工圖單頁並選擇性輸出裁切 PNG"""
     spans = extract_spans(page)
     full_text = page.get_text("text")
+    pdf_floor = extract_page_floor(spans, full_text, source_name)
 
     def spans_in(x0: float, x1: float, y0: float, y1: float) -> list[dict[str, Any]]:
         return sorted(
@@ -146,12 +207,17 @@ def parse_column_page(
         if is_main:
             m_mu = re.search(r"母(\d+)", shape_txt)
             qty_v = int(col_qty) if re.fullmatch(r"\d+", col_qty) else 0
-            len_v = int(col_b) if re.fullmatch(r"\d+", col_b) else (int(col_totlen) if re.fullmatch(r"\d+", col_totlen) else 0)
+            a_int = _parse_int_len(col_a)
+            b_int = _parse_int_len(col_b)
+            tot_int = _parse_int_len(col_totlen)
+            vert_len = max(a_int, b_int) if max(a_int, b_int) > 0 else tot_int
+            len_v = b_int if re.fullmatch(r"\d+", col_b) else (tot_int if re.fullmatch(r"\d+", col_totlen) else 0)
             main_bars.append({
                 "size": sz,
                 "coupler_mother": f"#{m_mu.group(1)}" if m_mu else "",
                 "a_len": col_a,
                 "b_len": len_v,
+                "vert_len": vert_len,
                 "qty": qty_v,
                 "total_len": col_totlen,
                 "y": round(yc, 1),
@@ -219,6 +285,7 @@ def parse_column_page(
     return {
         "page": page_no,
         "source_pdf": source_name,
+        "pdf_floor": pdf_floor,
         "seq": seq_no,
         "building": building,
         "col_id": col_id,

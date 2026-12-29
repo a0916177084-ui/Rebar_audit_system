@@ -252,6 +252,9 @@ code {
   color: var(--navy-900);
   font-weight: 700;
 }
+.file-label-input.floor-lbl {
+  width: 84px;
+}
 .file-del-btn {
   border: none;
   background: transparent;
@@ -529,6 +532,11 @@ dialog.preview-dialog::backdrop {
 }
 .spec-kv b { display: block; color: var(--slate-500); font-size: 0.76rem; }
 .spec-kv span { font-weight: 700; color: var(--slate-900); }
+.spec-kv.spec-full {
+  grid-column: 1 / -1;
+  padding-top: 8px;
+  border-top: 1px dashed var(--slate-300);
+}
 
 .compare-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
 @media (max-width: 900px) { .compare-grid { grid-template-columns: 1fr; } }

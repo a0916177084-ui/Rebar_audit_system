@@ -9,7 +9,7 @@
 
   // ===================== 狀態管理 =====================
   const fileStore = {
-    col: { shop_pdf: [], s3a: [], plan: [] },
+    col: { shop_pdf: [], prev_shop_pdf: [], s3a: [], plan: [] },
     beam: { shop_pdf: [], schedule: [], plan: [], num_plan: [], steel: [] },
   };
 
@@ -140,10 +140,13 @@
       if (slot === "steel" && !/\.(dwg|dxf)$/i.test(f.name)) continue;
       const exists = arr.some((x) => x.file.name === f.name && x.file.size === f.size);
       if (!exists) {
-        arr.push({
-          file: f,
-          label: (slot === "s3a" || (scope === "beam" && slot === "shop_pdf")) ? guessBuildingLabel(f.name) : "",
-        });
+        let autoLabel = "";
+        if (scope === "col" && slot === "prev_shop_pdf") {
+          autoLabel = guessFloorFromFilename(f.name);
+        } else if (slot === "s3a" || (scope === "beam" && slot === "shop_pdf")) {
+          autoLabel = guessBuildingLabel(f.name);
+        }
+        arr.push({ file: f, label: autoLabel });
       }
     }
     renderFileList(scope, slot);
@@ -159,7 +162,9 @@
       return;
     }
 
-    const needLabel = (scope === "col" && (slot === "s3a" || slot === "shop_pdf")) || (scope === "beam" && slot === "shop_pdf");
+    const needLabel =
+      (scope === "col" && (slot === "s3a" || slot === "shop_pdf" || slot === "prev_shop_pdf")) ||
+      (scope === "beam" && slot === "shop_pdf");
     if (slot === "steel" && arr.length > 6) {
       // 鋼柱製造圖常達 20~40 檔，顯示精簡摘要＋前 5 筆
       const preview = arr.slice(0, 5).map((item, idx) => chipHtml(scope, slot, item, idx, false)).join("");
@@ -179,8 +184,13 @@
 
   function chipHtml(scope, slot, item, idx, needLabel) {
     const slotTag = slot === "num_plan" ? `<span class="badge-opt">流水號</span>` : (slot === "plan" && scope === "beam" ? `<span class="badge-opt">S1A</span>` : "");
+    const isPrevFloorLbl = scope === "col" && slot === "prev_shop_pdf";
+    const lblPlaceholder = isPrevFloorLbl ? "樓層如2F" : "棟別";
+    const lblTitle = isPrevFloorLbl
+      ? "可手動指定樓層標籤（如 2F、1F）；留空則自動讀取 PDF 內標示樓層"
+      : "可輸入棟別標籤，如 A棟、B棟";
     const labelInput = needLabel
-      ? `<input type="text" class="file-label-input" value="${esc(item.label)}" placeholder="棟別" data-scope="${scope}" data-slot="${slot}" data-idx="${idx}" title="可輸入棟別標籤，如 A棟、B棟" />`
+      ? `<input type="text" class="file-label-input${isPrevFloorLbl ? " floor-lbl" : ""}" value="${esc(item.label)}" placeholder="${lblPlaceholder}" data-scope="${scope}" data-slot="${slot}" data-idx="${idx}" title="${lblTitle}" />`
       : "";
     return `
       <div class="file-chip">
@@ -205,6 +215,7 @@
     });
 
     $("#colShopInput").addEventListener("change", (e) => addFiles("col", "shop_pdf", e.target.files));
+    $("#colPrevShopInput").addEventListener("change", (e) => addFiles("col", "prev_shop_pdf", e.target.files));
     $("#colS3aInput").addEventListener("change", (e) => addFiles("col", "s3a", e.target.files));
     $("#colPlanInput").addEventListener("change", (e) => addFiles("col", "plan", e.target.files, true));
 
@@ -549,7 +560,7 @@
         <table class="data-table">
           <thead>
             <tr>
-              <th>棟別</th><th>頁碼</th><th>柱號</th><th>狀態</th><th>斷面</th><th>主筋(實繪)</th>
+              <th>棟別</th><th>頁碼</th><th>柱號</th><th>狀態</th><th>斷面</th><th>施工主筋（含前層續接）</th>
               <th>異徑母套筒</th><th>外箍／縮柱</th><th>樓高/Hn</th><th>法定Lo / 實中央區</th>
               <th>箍筋檢核</th><th>繫筋(外/橫/縱/斜)</th><th>斷面對照</th>
             </tr>
@@ -558,6 +569,8 @@
             ${cols.map((c) => {
               const origIdx = currentResult.columns.indexOf(c);
               const stCls = c.high_cnt > 0 ? "tag-high" : (c.med_cnt > 0 ? "tag-med" : "tag-ok");
+              const shopRbText = c.shop_rebar || c.struct_rebar || "-";
+              const structRbText = c.struct_rebar || "-";
               return `
                 <tr class="clickable" data-open-col="${origIdx}" title="點擊開啟施工圖 vs 結構圖並排放大預覽">
                   <td>${esc(c.building)}</td>
@@ -565,7 +578,7 @@
                   <td><b>${esc(c.col_id)}</b></td>
                   <td><span class="tag ${stCls}">${esc(c.overall_status)}</span></td>
                   <td>${esc(c.struct_section)}</td>
-                  <td>${esc(c.struct_rebar)}</td>
+                  <td>${esc(shopRbText)}<br><small class="muted">結構：${esc(structRbText)}</small></td>
                   <td>${esc(c.shop_mothers)}</td>
                   <td>${esc(c.shop_outer)}${c.is_shrink_next ? `<br><small class="muted">縮→${esc(c.struct_next_section)}</small>` : ""}</td>
                   <td>${esc(c.floor_h)} / ${esc(c.hn_cm)}</td>
@@ -769,13 +782,35 @@
     $("#dlgColTitle").textContent = `${c.building} ${c.col_id}（施工圖第 ${c.page} 頁）— ${c.overall_status}`;
     $("#dlgColMeta").textContent = `第 ${dlgColIndex + 1} / ${cols.length} 根柱 ｜ 可按鍵盤 ← / → 快速切換相鄰柱`;
 
+    const coDetails = c.shop_rebar_carryover_details || [];
+    let coStripHtml = "";
+    if (coDetails.length) {
+      const byFl = new Map();
+      for (const d of coDetails) {
+        const fl = d.floor || "前層";
+        if (!byFl.has(fl)) byFl.set(fl, []);
+        byFl.get(fl).push(d);
+      }
+      const flParts = [];
+      for (const [fl, arr] of byFl.entries()) {
+        const subQty = arr.reduce((acc, it) => acc + (Number(it.qty) || 0), 0);
+        const itemsTxt = arr.map((it) => `${esc(it.size)} L=${esc(it.len)}×${esc(it.qty)}`).join("、");
+        flParts.push(`<b>${esc(fl)}</b>：${itemsTxt}（小計 ${subQty} 支）`);
+      }
+      const curQ = c.shop_rebar_current_qty ?? 0;
+      const effQ = c.shop_rebar_effective_qty ?? (curQ + (c.shop_rebar_carryover_qty ?? 0));
+      coStripHtml = `<div class="spec-kv spec-full"><b>跨層續接主筋明細</b><span>${flParts.join(" ＋ ")} ＋ <b>本層</b> ${curQ} 支 ＝ <b>共 ${effQ} 支</b></span></div>`;
+    }
+
     $("#dlgSpecStrip").innerHTML = `
       <div class="spec-kv"><b>斷面 (施工 / 結構)</b><span>${esc(c.shop_section)} / ${esc(c.struct_section)}</span></div>
-      <div class="spec-kv"><b>主筋 (實繪)</b><span>${esc(c.struct_rebar)}</span></div>
+      <div class="spec-kv"><b>施工主筋 (含前層續接)</b><span>${esc(c.shop_rebar || "-")}</span></div>
+      <div class="spec-kv"><b>結構主筋 (實繪基準)</b><span>${esc(c.struct_rebar || "-")}</span></div>
       <div class="spec-kv"><b>跨層異徑母套筒</b><span>${esc(c.shop_mothers)}（${esc(c.coupler_status)}）</span></div>
       <div class="spec-kv"><b>外箍 / 上層縮柱</b><span>${esc(c.shop_outer)} ｜ ${esc(c.shrink_status)}</span></div>
       <div class="spec-kv"><b>耐震圍束 Lo 驗算</b><span>H=${c.floor_h}, Hn=${c.hn_cm}, Lo=${c.lo_cm}cm, 實中央區=${c.real_mid_h}cm</span></div>
       <div class="spec-kv"><b>繫筋排數 (施工 / 結構)</b><span>${esc(c.shop_ties_summary)}</span></div>
+      ${coStripHtml}
     `;
 
     updateDlgShopImage(c);

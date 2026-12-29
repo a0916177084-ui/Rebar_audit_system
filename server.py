@@ -147,6 +147,7 @@ def execute_audit_job(run_id: str, run_dir: Path, meta: dict[str, Any]) -> None:
     try:
         if audit_type == "column":
             shop_files = [u for u in uploads if u["slot"] == "shop_pdf"]
+            prev_shop_files = [u for u in uploads if u["slot"] == "prev_shop_pdf"]
             s3a_files = [u for u in uploads if u["slot"] == "s3a"]
             plan_files = [u for u in uploads if u["slot"] == "plan"]
 
@@ -177,6 +178,10 @@ def execute_audit_job(run_id: str, run_dir: Path, meta: dict[str, Any]) -> None:
                 lbl = u.get("label", "").strip()
                 fp = str(run_dir / u["rel_path"])
                 cmd.extend(["--shop-pdf", f"{lbl}={fp}" if lbl else fp])
+            for u in prev_shop_files:
+                lbl = u.get("label", "").strip()
+                fp = str(run_dir / u["rel_path"])
+                cmd.extend(["--prev-shop-pdf", f"{lbl}={fp}" if lbl else fp])
             for u in s3a_files:
                 lbl = u.get("label", "").strip() or "全區"
                 fp = str(run_dir / u["rel_path"])

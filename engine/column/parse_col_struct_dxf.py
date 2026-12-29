@@ -34,6 +34,66 @@ def load_font(size: int, bold: bool = False):
         return ImageFont.load_default()
 
 
+def norm_floor(floor: str) -> str:
+    """正規化樓層字串（如 '3' -> '3F'、'2fl' -> '2F'、'b1f' -> 'B1F'）"""
+    fl = str(floor or "").strip().upper().replace("FL", "F")
+    if not fl:
+        return ""
+    if re.fullmatch(r"\d+", fl):
+        return f"{fl}F"
+    return fl
+
+
+def floor_to_index(floor: str) -> int | None:
+    """將樓層轉為連續整數索引，使 B1F(0) 與 1F(1) 相差剛好為 1"""
+    fl = norm_floor(floor)
+    m_b = re.fullmatch(r"B(\d+)F", fl)
+    if m_b:
+        return 1 - int(m_b.group(1))
+    m_f = re.fullmatch(r"(\d+)F", fl)
+    if m_f:
+        return int(m_f.group(1))
+    return None
+
+
+def compute_floor_delta(
+    src_floor: str,
+    target_floor: str,
+    prev_floor: str = "",
+    prev2_floor: str = "",
+) -> int | None:
+    """
+    計算來源樓層與目標樓層的向上差距 Δ（>=1 表示來源在目標之下 Δ 層）。
+    支援 '-1' / '-2' 相對寫法，或直接比對 prev_floor / prev2_floor。
+    """
+    src_raw = str(src_floor or "").strip().upper().replace("FL", "F")
+    if not src_raw:
+        return None
+    if src_raw == "-1":
+        return 1
+    if src_raw == "-2":
+        return 2
+    m_rel = re.fullmatch(r"-(\d+)", src_raw)
+    if m_rel:
+        return int(m_rel.group(1))
+
+    src = norm_floor(src_raw)
+    tgt = norm_floor(target_floor)
+    pf1 = norm_floor(prev_floor)
+    pf2 = norm_floor(prev2_floor)
+
+    if pf1 and src == pf1:
+        return 1
+    if pf2 and src == pf2:
+        return 2
+
+    ti = floor_to_index(tgt)
+    si = floor_to_index(src)
+    if ti is not None and si is not None:
+        return ti - si
+    return None
+
+
 def infer_adjacent_floors(floor: str) -> tuple[str, str]:
     """依目標樓層自動推算 (下層, 上層)，如 '2F' -> ('1F', '3F')、'1F' -> ('B1F', '2F')、'B1F' -> ('B2F', '1F')"""
     fl = floor.strip().upper()
